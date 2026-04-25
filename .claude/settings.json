@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Bash(git commit*)",
+            "timeout": 180,
+            "statusMessage": "Running cargo fmt + clippy before commit...",
+            "command": "set -o pipefail; cd /Users/fabien/git/nutstash 2>/dev/null || { echo '{\"continue\":true}'; exit 0; }; errors=\"\"; if ! fmt_out=$(cargo fmt --all -- --check 2>&1); then errors+=\"cargo fmt --check FAILED:\\n${fmt_out}\\n\\n\"; fi; if ! clippy_out=$(cargo clippy --all-targets --all-features -- -D warnings 2>&1); then errors+=\"cargo clippy FAILED:\\n${clippy_out}\\n\\n\"; fi; if [ -n \"$errors\" ]; then jq -n --arg reason \"$errors\" '{decision:\"block\",reason:(\"Commit blocked. Fix these before committing, then retry:\\n\\n\" + $reason + \"Also: perform a code review of the staged changes before committing (project rule).\")}'; else jq -n '{systemMessage:\"Pre-commit checks passed (fmt + clippy). Reminder: do a code review of the staged changes before finalizing the commit.\"}'; fi"
+          }
+        ]
+      }
+    ]
+  }
+}
