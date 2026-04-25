@@ -7,8 +7,8 @@ CREATE TABLE accounts (
     institution TEXT NOT NULL,
     kind        TEXT NOT NULL CHECK (kind IN ('checking','savings','credit_card','brokerage','cash')),
     currency    TEXT NOT NULL CHECK (currency IN ('CAD','USD','EUR')),
-    opened_at   TEXT,
-    closed_at   TEXT
+    opened_at   TEXT CHECK (opened_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', opened_at) IS NOT NULL),
+    closed_at   TEXT CHECK (closed_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', closed_at) IS NOT NULL)
 );
 
 CREATE TABLE categories (
@@ -31,9 +31,9 @@ CREATE TABLE imports (
 CREATE TABLE transactions (
     id                INTEGER PRIMARY KEY,
     account_id        INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
-    posted_at         TEXT NOT NULL,
+    posted_at         TEXT NOT NULL CHECK (strftime('%Y-%m-%dT%H:%M:%fZ', posted_at) IS NOT NULL),
     amount            NUMERIC NOT NULL,
-    currency          TEXT NOT NULL CHECK (length(currency) = 3),
+    currency          TEXT NOT NULL CHECK (currency IN ('CAD','USD','EUR')),
     description_raw   TEXT NOT NULL,
     merchant          TEXT,
     category_id       INTEGER REFERENCES categories(id) ON DELETE SET NULL,
@@ -41,6 +41,7 @@ CREATE TABLE transactions (
     import_id         INTEGER REFERENCES imports(id) ON DELETE SET NULL,
     source_row_hash   TEXT,
     created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        CHECK (strftime('%Y-%m-%dT%H:%M:%fZ', created_at) IS NOT NULL)
 );
 
 CREATE INDEX idx_transactions_account_posted ON transactions(account_id, posted_at);

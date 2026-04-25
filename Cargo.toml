@@ -32,6 +32,11 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 axum = "0.7"
 tower-http = { version = "0.5", features = ["trace"] }
 
+# Import
+csv = "1"
+sha2 = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+
 # DB
 sqlx = { version = "0.8", default-features = false, features = [
     "runtime-tokio-rustls",

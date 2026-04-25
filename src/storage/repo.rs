@@ -111,11 +111,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_accounts_rejects_bad_timestamp() {
-        // Bypass the CHECK-less `opened_at` column by writing a bogus timestamp.
+    async fn schema_rejects_bad_timestamp_on_insert() {
+        // The CHECK constraint on opened_at should reject non-RFC3339 strings
+        // before they ever reach `list_accounts`.
         let pool = open_in_memory().await.unwrap();
-        insert_account(&pool, "A", "X", "checking", "CAD", Some("not-a-timestamp")).await;
-        let err = list_accounts(&pool).await.unwrap_err();
+        let err = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency, opened_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind("A")
+        .bind("X")
+        .bind("checking")
+        .bind("CAD")
+        .bind("not-a-timestamp")
+        .execute(&pool)
+        .await
+        .expect_err("CHECK should reject bogus timestamp");
+        assert!(
+            err.to_string().to_lowercase().contains("check"),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn parse_dt_rejects_bad_strings() {
+        let err = parse_dt(Some("nope")).unwrap_err();
         assert!(matches!(err, StorageError::Decode(_)), "got {err:?}");
+        assert_eq!(parse_dt(None).unwrap(), None);
     }
 }

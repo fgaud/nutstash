@@ -1,11 +1,54 @@
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
+use clap::{Parser, Subcommand};
+use nutstash::account::AccountId;
 use nutstash::http::{router, AppState};
+use nutstash::import::import_rogers_csv;
+use sqlx::SqlitePool;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(name = "nutstash", version, about = "Personal banking aggregator")]
+struct Cli {
+    /// Override the database location (also honors NUTSTASH_DB env var).
+    #[arg(long, global = true, env = "NUTSTASH_DB")]
+    db: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the HTTP server (default).
+    Serve {
+        /// Address to listen on (also honors NUTSTASH_BIND env var).
+        #[arg(long, env = "NUTSTASH_BIND", default_value = "127.0.0.1:4545")]
+        bind: String,
+    },
+    /// Import transactions from a CSV file.
+    Import {
+        #[command(subcommand)]
+        source: ImportSource,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ImportSource {
+    /// Import a Rogers Bank credit-card CSV export.
+    Rogers {
+        /// Target account id. Must be an existing CAD account.
+        #[arg(long)]
+        account_id: i64,
+        /// Path to the CSV file.
+        file: PathBuf,
+    },
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -15,30 +58,122 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let db_path = std::env::var("NUTSTASH_DB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| default_db_path());
+    let cli = Cli::parse();
+    let db_path = cli.db.unwrap_or_else(default_db_path);
     tracing::info!(path = %db_path.display(), "opening database");
     let pool = nutstash::storage::open(&db_path)
         .await
         .context("open database")?;
 
-    let app = router(AppState {
-        pool: Arc::new(pool),
-    })
-    .layer(TraceLayer::new_for_http());
-
-    let addr: SocketAddr = std::env::var("NUTSTASH_BIND")
-        .unwrap_or_else(|_| "127.0.0.1:4545".to_string())
-        .parse()
-        .context("parse NUTSTASH_BIND")?;
-    tracing::info!(%addr, "listening");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
-    Ok(())
+    let cmd = cli.command.unwrap_or_else(|| Command::Serve {
+        bind: std::env::var("NUTSTASH_BIND").unwrap_or_else(|_| "127.0.0.1:4545".to_string()),
+    });
+    run(cmd, &pool, &mut std::io::stdout()).await
 }
 
 fn default_db_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".nutstash").join("nutstash.db")
+}
+
+/// Dispatch a parsed command against an already-open pool. Output a user
+/// would see on stdout is written to `out` so tests can assert on it.
+async fn run(cmd: Command, pool: &SqlitePool, out: &mut dyn Write) -> anyhow::Result<()> {
+    match cmd {
+        Command::Serve { bind } => {
+            let app = router(AppState {
+                pool: Arc::new(pool.clone()),
+            })
+            .layer(TraceLayer::new_for_http());
+
+            let addr: SocketAddr = bind.parse().context("parse --bind")?;
+            tracing::info!(%addr, "listening");
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            axum::serve(listener, app).await?;
+        }
+        Command::Import {
+            source: ImportSource::Rogers { account_id, file },
+        } => {
+            let summary = import_rogers_csv(pool, AccountId(account_id), &file)
+                .await
+                .with_context(|| format!("import rogers csv {}", file.display()))?;
+            writeln!(
+                out,
+                "rogers: total={} inserted={} skipped_duplicates={}",
+                summary.total, summary.inserted, summary.skipped_duplicates
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nutstash::storage::open_in_memory;
+    use sqlx::Row;
+
+    fn fixture_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("rogers_sample.csv")
+    }
+
+    async fn seed_account(pool: &SqlitePool, currency: &str) -> i64 {
+        sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Rogers WE', 'Rogers Bank', 'credit_card', ?)
+             RETURNING id",
+        )
+        .bind(currency)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .get(0)
+    }
+
+    fn import_cmd(account_id: i64, file: PathBuf) -> Command {
+        Command::Import {
+            source: ImportSource::Rogers { account_id, file },
+        }
+    }
+
+    #[tokio::test]
+    async fn import_rogers_prints_summary_and_is_idempotent() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = seed_account(&pool, "CAD").await;
+
+        let mut out = Vec::<u8>::new();
+        run(import_cmd(acct, fixture_path()), &pool, &mut out)
+            .await
+            .unwrap();
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(stdout.contains("total=4"), "stdout: {stdout}");
+        assert!(stdout.contains("inserted=4"), "stdout: {stdout}");
+        assert!(stdout.contains("skipped_duplicates=0"), "stdout: {stdout}");
+
+        let mut out2 = Vec::<u8>::new();
+        run(import_cmd(acct, fixture_path()), &pool, &mut out2)
+            .await
+            .unwrap();
+        let stdout2 = String::from_utf8(out2).unwrap();
+        assert!(stdout2.contains("inserted=0"), "stdout: {stdout2}");
+        assert!(
+            stdout2.contains("skipped_duplicates=4"),
+            "stdout: {stdout2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_rogers_reports_missing_account() {
+        let pool = open_in_memory().await.unwrap();
+
+        let mut out = Vec::<u8>::new();
+        let err = run(import_cmd(42, fixture_path()), &pool, &mut out)
+            .await
+            .unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(chain.contains("account 42 not found"), "chain: {chain}");
+    }
 }
