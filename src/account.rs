@@ -9,14 +9,10 @@ use crate::money::Currency;
 pub struct AccountId(pub i64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Display, EnumString)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
 pub enum AccountKind {
-    Checking,
-    Savings,
+    Cash,
     CreditCard,
     Brokerage,
-    Cash,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,23 +31,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn account_kind_serializes_snake_case() {
+    fn account_kind_serializes_pascal_case() {
         assert_eq!(
             serde_json::to_string(&AccountKind::CreditCard).unwrap(),
-            "\"credit_card\""
+            "\"CreditCard\""
         );
-        let back: AccountKind = serde_json::from_str("\"brokerage\"").unwrap();
+        let back: AccountKind = serde_json::from_str("\"Brokerage\"").unwrap();
         assert!(matches!(back, AccountKind::Brokerage));
     }
 
     #[test]
     fn account_kind_from_str_roundtrip() {
         for kind in [
-            AccountKind::Checking,
-            AccountKind::Savings,
+            AccountKind::Cash,
             AccountKind::CreditCard,
             AccountKind::Brokerage,
-            AccountKind::Cash,
         ] {
             let s = kind.to_string();
             let parsed: AccountKind = s.parse().unwrap();
@@ -62,9 +56,10 @@ mod tests {
     #[test]
     fn account_kind_from_str_rejects_unknown() {
         assert!("crypto".parse::<AccountKind>().is_err());
-        // Strum is case-sensitive by default, which matches what we want: the
-        // DB stores lowercase and we don't want silent coercion.
-        assert!("Checking".parse::<AccountKind>().is_err());
+        // Strum is case-sensitive by default: the DB stores the exact
+        // PascalCase spelling and we don't want silent coercion.
+        assert!("cash".parse::<AccountKind>().is_err());
+        assert!("credit_card".parse::<AccountKind>().is_err());
     }
 
     #[test]
@@ -73,7 +68,7 @@ mod tests {
             id: AccountId(42),
             name: "Main".into(),
             institution: "CIBC".into(),
-            kind: AccountKind::Checking,
+            kind: AccountKind::Cash,
             currency: Currency::Cad,
             opened_at: None,
             closed_at: None,
@@ -83,6 +78,6 @@ mod tests {
         assert_eq!(back.id.0, 42);
         assert_eq!(back.name, "Main");
         assert_eq!(back.currency.code(), "CAD");
-        assert!(matches!(back.kind, AccountKind::Checking));
+        assert!(matches!(back.kind, AccountKind::Cash));
     }
 }
