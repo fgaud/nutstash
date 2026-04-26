@@ -435,8 +435,26 @@ fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
 
 #[derive(Debug, Deserialize, Default)]
 pub struct TransactionsQuery {
+    // The "All accounts" option in the filter form submits `account_id=`
+    // (empty string). Without the custom deserializer, serde tries to parse
+    // that as an i64 and fails with a 500. Treat empty / missing as `None`.
+    #[serde(default, deserialize_with = "empty_string_as_none")]
     pub account_id: Option<i64>,
+    #[serde(default, deserialize_with = "empty_string_as_none")]
     pub limit: Option<i64>,
+}
+
+fn empty_string_as_none<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let opt = Option::<String>::deserialize(de)?;
+    match opt.as_deref() {
+        None | Some("") => Ok(None),
+        Some(s) => s.parse::<T>().map(Some).map_err(serde::de::Error::custom),
+    }
 }
 
 pub async fn transactions_page(

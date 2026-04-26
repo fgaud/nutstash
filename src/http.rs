@@ -335,6 +335,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transactions_page_treats_empty_account_id_as_all() {
+        // The filter form submits `account_id=` (empty) for "All accounts".
+        // That must not 500 on query-string parsing.
+        let pool = open_in_memory().await.unwrap();
+        seed_data(&pool).await;
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, "/transactions?account_id=").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("3 row(s)"), "body: {body}");
+    }
+
+    #[tokio::test]
     async fn transactions_page_filters_by_account_id() {
         let pool = open_in_memory().await.unwrap();
         let (rogers, _cibc) = seed_data(&pool).await;
