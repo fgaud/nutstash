@@ -31,6 +31,7 @@ pub struct AccountsFlash {
     pub updated: Option<String>,
     pub deleted: Option<String>,
     pub imported: Option<String>,
+    pub files: Option<usize>,
     pub total: Option<usize>,
     pub inserted: Option<usize>,
     pub skipped: Option<usize>,
@@ -57,7 +58,8 @@ pub async fn accounts_page(
             }
             @if let Some(name) = &flash.imported {
                 p.flash {
-                    "Imported into " strong { (name) } ": "
+                    "Imported into " strong { (name) } " from "
+                    (flash.files.unwrap_or(1)) " file(s): "
                     (flash.total.unwrap_or(0)) " row(s), "
                     (flash.inserted.unwrap_or(0)) " new, "
                     (flash.skipped.unwrap_or(0)) " duplicates."
@@ -266,8 +268,7 @@ pub async fn import_into_account(
     mut multipart: Multipart,
 ) -> Result<Redirect, WebError> {
     let mut source: Option<String> = None;
-    let mut file_bytes: Option<Vec<u8>> = None;
-    let mut file_name: Option<String> = None;
+    let mut files: Vec<(Option<String>, Vec<u8>)> = Vec::new();
 
     while let Some(field) = multipart
         .next_field()
@@ -284,30 +285,41 @@ pub async fn import_into_account(
                 );
             }
             Some("file") => {
-                file_name = field.file_name().map(|s| s.to_string());
+                let name = field.file_name().map(|s| s.to_string());
                 let bytes = field
                     .bytes()
                     .await
                     .map_err(|e| anyhow::anyhow!("read file field: {e}"))?;
-                file_bytes = Some(bytes.to_vec());
+                if !bytes.is_empty() {
+                    files.push((name, bytes.to_vec()));
+                }
             }
             _ => {}
         }
     }
 
     let source = source.ok_or_else(|| anyhow::anyhow!("missing `source` field"))?;
-    let bytes = file_bytes.ok_or_else(|| anyhow::anyhow!("missing `file` field"))?;
-    if bytes.is_empty() {
-        return Err(WebError(anyhow::anyhow!("uploaded file is empty")));
+    if files.is_empty() {
+        return Err(WebError(anyhow::anyhow!("no file uploaded")));
     }
-    let label = file_name.as_deref();
 
     let acct = AccountId(account_id);
-    let summary = match source.as_str() {
-        "rogers" => crate::import::import_rogers_bytes(&state.pool, acct, &bytes, label).await?,
-        "cibc" => crate::import::import_cibc_bytes(&state.pool, acct, &bytes, label).await?,
-        other => return Err(WebError(anyhow::anyhow!("unknown source kind {other:?}"))),
-    };
+    let mut totals = crate::import::ImportSummary::default();
+    for (label, bytes) in &files {
+        let s = match source.as_str() {
+            "rogers" => {
+                crate::import::import_rogers_bytes(&state.pool, acct, bytes, label.as_deref())
+                    .await?
+            }
+            "cibc" => {
+                crate::import::import_cibc_bytes(&state.pool, acct, bytes, label.as_deref()).await?
+            }
+            other => return Err(WebError(anyhow::anyhow!("unknown source kind {other:?}"))),
+        };
+        totals.total += s.total;
+        totals.inserted += s.inserted;
+        totals.skipped_duplicates += s.skipped_duplicates;
+    }
 
     // Look up the account name for the flash message so the user sees which
     // account they just imported into.
@@ -320,9 +332,10 @@ pub async fn import_into_account(
 
     let qs = form_urlencoded::Serializer::new(String::new())
         .append_pair("imported", &name)
-        .append_pair("total", &summary.total.to_string())
-        .append_pair("inserted", &summary.inserted.to_string())
-        .append_pair("skipped", &summary.skipped_duplicates.to_string())
+        .append_pair("files", &files.len().to_string())
+        .append_pair("total", &totals.total.to_string())
+        .append_pair("inserted", &totals.inserted.to_string())
+        .append_pair("skipped", &totals.skipped_duplicates.to_string())
         .finish();
     Ok(Redirect::to(&format!("/accounts?{qs}")))
 }
@@ -351,7 +364,7 @@ fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
                         option value="rogers" { "Rogers CSV" }
                         option value="cibc" { "CIBC CSV" }
                     }
-                    input type="file" name="file" accept=".csv,text/csv" required;
+                    input type="file" name="file" accept=".csv,text/csv" multiple required;
                     button type="submit" { "Import" }
                 }
             }

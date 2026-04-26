@@ -394,19 +394,27 @@ mod tests {
     }
 
     fn multipart_body(boundary: &str, source: &str, filename: &str, file_bytes: &[u8]) -> Vec<u8> {
+        multipart_body_many(boundary, source, &[(filename, file_bytes)])
+    }
+
+    fn multipart_body_many(boundary: &str, source: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
         out.extend_from_slice(b"Content-Disposition: form-data; name=\"source\"\r\n\r\n");
         out.extend_from_slice(source.as_bytes());
         out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        out.extend_from_slice(
-            format!("Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n")
+        for (filename, bytes) in files {
+            out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            out.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
+                )
                 .as_bytes(),
-        );
-        out.extend_from_slice(b"Content-Type: text/csv\r\n\r\n");
-        out.extend_from_slice(file_bytes);
-        out.extend_from_slice(b"\r\n");
+            );
+            out.extend_from_slice(b"Content-Type: text/csv\r\n\r\n");
+            out.extend_from_slice(bytes);
+            out.extend_from_slice(b"\r\n");
+        }
         out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
         out
     }
@@ -460,6 +468,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count.0, 4);
+    }
+
+    #[tokio::test]
+    async fn import_upload_aggregates_multiple_files() {
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let app = router(AppState {
+            pool: Arc::new(pool.clone()),
+        });
+
+        let csv_a = include_bytes!("../tests/fixtures/rogers_sample.csv");
+        // Fabricate a second CSV whose rows don't hash-collide with csv_a by
+        // using different reference numbers and amounts. Same header.
+        let header = "Date,Posted Date,Reference Number,Activity Type,Activity Status,\
+            Card Number,Merchant Category Description,Merchant Name,Merchant City,\
+            Merchant State or Province,Merchant Country Code,Merchant Postal Code,\
+            Amount,Rewards,Name on Card";
+        let csv_b = format!(
+            "{header}\n\
+             2026-04-01,2026-04-02,\"44444444444444444444444\",TRANS,APPROVED,\
+             ************1111,Eating Places and Restaurants,TEST CAFE TWO,VANCOUVER,BC,\
+             CAN,V6B0A1,$7.50,,TESTER ONE\n\
+             2026-04-03,2026-04-04,\"55555555555555555555555\",TRANS,APPROVED,\
+             ************1111,Grocery Stores and Supermarkets,TEST GROCER TWO,VANCOUVER,\
+             BC,CAN,V6B0A1,$42.00,,TESTER ONE\n"
+        );
+
+        let boundary = "----nutstashboundary";
+        let body = multipart_body_many(
+            boundary,
+            "rogers",
+            &[("march.csv", csv_a), ("april.csv", csv_b.as_bytes())],
+        );
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/accounts/{acct}/import"))
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let location = res.headers().get("location").unwrap().to_str().unwrap();
+        assert!(location.contains("files=2"), "location: {location}");
+        assert!(location.contains("total=6"), "location: {location}");
+        assert!(location.contains("inserted=6"), "location: {location}");
+        assert!(location.contains("skipped=0"), "location: {location}");
+
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count.0, 6);
     }
 
     #[tokio::test]
