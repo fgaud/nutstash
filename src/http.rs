@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use sqlx::SqlitePool;
 
@@ -21,7 +21,14 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/accounts", get(list_accounts))
         .route("/", get(web::index))
-        .route("/accounts", get(web::accounts_page))
+        .route(
+            "/accounts",
+            get(web::accounts_page).post(web::create_account),
+        )
+        .route("/accounts/:id", post(web::update_account))
+        .route("/accounts/:id/edit", get(web::edit_account_page))
+        .route("/accounts/:id/delete", post(web::delete_account))
+        .route("/accounts/:id/import", post(web::import_into_account))
         .route("/transactions", get(web::transactions_page))
         .with_state(state)
 }
@@ -147,7 +154,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency) \
-             VALUES ('Main', 'CIBC', 'checking', 'CAD')",
+             VALUES ('Main', 'CIBC', 'Cash', 'CAD')",
         )
         .execute(&pool)
         .await
@@ -186,7 +193,7 @@ mod tests {
     async fn seed_data(pool: &SqlitePool) -> (i64, i64) {
         let rogers: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Rogers WE', 'Rogers Bank', 'credit_card', 'CAD') RETURNING id",
+             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(pool)
         .await
@@ -194,7 +201,7 @@ mod tests {
         .get(0);
         let cibc: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('CIBC Dividend', 'CIBC', 'credit_card', 'CAD') RETURNING id",
+             VALUES ('CIBC Dividend', 'CIBC', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(pool)
         .await
@@ -306,5 +313,296 @@ mod tests {
             body.contains("No transactions match this filter."),
             "body: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn create_account_inserts_row_and_redirects() {
+        let pool = open_in_memory().await.unwrap();
+        let app = router(AppState {
+            pool: Arc::new(pool.clone()),
+        });
+        let body = form_urlencoded::Serializer::new(String::new())
+            .append_pair("name", "  Brand New  ")
+            .append_pair("institution", "CIBC")
+            .append_pair("kind", "CreditCard")
+            .append_pair("currency", "CAD")
+            .finish();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/accounts")
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        "application/x-www-form-urlencoded",
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let location = res.headers().get("location").unwrap().to_str().unwrap();
+        assert!(
+            location.starts_with("/accounts?created=Brand+New")
+                || location.starts_with("/accounts?created=Brand%20New"),
+            "location: {location}"
+        );
+
+        let name: (String,) = sqlx::query_as("SELECT name FROM accounts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(name.0, "Brand New", "name must be trimmed");
+    }
+
+    #[tokio::test]
+    async fn create_account_rejects_blank_name() {
+        let pool = open_in_memory().await.unwrap();
+        let app = router(AppState {
+            pool: Arc::new(pool.clone()),
+        });
+        let body = form_urlencoded::Serializer::new(String::new())
+            .append_pair("name", "   ")
+            .append_pair("institution", "CIBC")
+            .append_pair("kind", "CreditCard")
+            .append_pair("currency", "CAD")
+            .finish();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/accounts")
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        "application/x-www-form-urlencoded",
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM accounts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count.0, 0);
+    }
+
+    fn multipart_body(boundary: &str, source: &str, filename: &str, file_bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        out.extend_from_slice(b"Content-Disposition: form-data; name=\"source\"\r\n\r\n");
+        out.extend_from_slice(source.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        out.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n")
+                .as_bytes(),
+        );
+        out.extend_from_slice(b"Content-Type: text/csv\r\n\r\n");
+        out.extend_from_slice(file_bytes);
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn import_upload_inserts_rows_and_redirects_with_summary() {
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let app = router(AppState {
+            pool: Arc::new(pool.clone()),
+        });
+
+        let csv = include_bytes!("../tests/fixtures/rogers_sample.csv");
+        let boundary = "----nutstashboundary";
+        let body = multipart_body(boundary, "rogers", "statement.csv", csv);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/accounts/{acct}/import"))
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let location = res.headers().get("location").unwrap().to_str().unwrap();
+        assert!(
+            location.contains("imported=Rogers+WE"),
+            "location: {location}"
+        );
+        assert!(location.contains("total=4"), "location: {location}");
+        assert!(location.contains("inserted=4"), "location: {location}");
+        assert!(location.contains("skipped=0"), "location: {location}");
+
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count.0, 4);
+    }
+
+    #[tokio::test]
+    async fn import_upload_rejects_unknown_source() {
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('A', 'B', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let app = router(AppState {
+            pool: Arc::new(pool.clone()),
+        });
+
+        let boundary = "----nutstashboundary";
+        let body = multipart_body(boundary, "wellsfargo", "statement.csv", b"x,y,z\n1,2,3\n");
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/accounts/{acct}/import"))
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn edit_account_page_renders_current_values() {
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, &format!("/accounts/{acct}/edit")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Rogers WE"), "body: {body}");
+        assert!(body.contains("Rogers Bank"), "body: {body}");
+        assert!(
+            body.contains("selected") && body.contains("CreditCard"),
+            "body: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_account_persists_new_values() {
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Old', 'CIBC', 'Cash', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let app = router(AppState {
+            pool: Arc::new(pool.clone()),
+        });
+        let body = form_urlencoded::Serializer::new(String::new())
+            .append_pair("name", "New Name")
+            .append_pair("institution", "CIBC")
+            .append_pair("kind", "Brokerage")
+            .append_pair("currency", "USD")
+            .finish();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/accounts/{acct}"))
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        "application/x-www-form-urlencoded",
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let row: (String, String, String) =
+            sqlx::query_as("SELECT name, kind, currency FROM accounts WHERE id = ?")
+                .bind(acct)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row.0, "New Name");
+        assert_eq!(row.1, "Brokerage");
+        assert_eq!(row.2, "USD");
+    }
+
+    #[tokio::test]
+    async fn delete_account_wipes_row_and_redirects() {
+        let pool = open_in_memory().await.unwrap();
+        let (rogers, _cibc) = seed_data(&pool).await;
+        let app = router(AppState {
+            pool: Arc::new(pool.clone()),
+        });
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/accounts/{rogers}/delete"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let location = res.headers().get("location").unwrap().to_str().unwrap();
+        assert!(
+            location.contains("deleted=Rogers+WE"),
+            "location: {location}"
+        );
+
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM accounts WHERE id = ?")
+            .bind(rogers)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+        // Rogers had 2 transactions; the CIBC row should remain.
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
     }
 }

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use axum::extract::{Query, State};
+use axum::extract::{Form, Multipart, Path, Query, State};
 use axum::response::Redirect;
 use maud::{html, Markup, DOCTYPE};
 use rust_decimal::Decimal;
@@ -11,21 +11,60 @@ use serde::Deserialize;
 
 use crate::http::{AppState, WebError};
 use crate::storage::repo::{self, TransactionListItem};
-use crate::{Account, AccountId};
+use crate::{Account, AccountId, AccountKind, Currency};
+
+const ACCOUNT_KINDS: &[AccountKind] = &[
+    AccountKind::Cash,
+    AccountKind::CreditCard,
+    AccountKind::Brokerage,
+];
+
+const CURRENCIES: &[Currency] = &[Currency::Cad, Currency::Usd, Currency::Eur];
 
 pub async fn index() -> Redirect {
     Redirect::to("/accounts")
 }
 
-pub async fn accounts_page(State(state): State<AppState>) -> Result<Markup, WebError> {
+#[derive(Debug, Deserialize, Default)]
+pub struct AccountsFlash {
+    pub created: Option<String>,
+    pub updated: Option<String>,
+    pub deleted: Option<String>,
+    pub imported: Option<String>,
+    pub total: Option<usize>,
+    pub inserted: Option<usize>,
+    pub skipped: Option<usize>,
+}
+
+pub async fn accounts_page(
+    Query(flash): Query<AccountsFlash>,
+    State(state): State<AppState>,
+) -> Result<Markup, WebError> {
     let accounts = repo::list_accounts(&state.pool).await?;
     let balances = repo::account_balances(&state.pool).await?;
     Ok(layout(
         "Accounts",
         html! {
             h1 { "Accounts" }
+            @if let Some(name) = &flash.created {
+                p.flash { "Created account " strong { (name) } "." }
+            }
+            @if let Some(name) = &flash.updated {
+                p.flash { "Updated account " strong { (name) } "." }
+            }
+            @if let Some(name) = &flash.deleted {
+                p.flash { "Deleted account " strong { (name) } " and its transactions." }
+            }
+            @if let Some(name) = &flash.imported {
+                p.flash {
+                    "Imported into " strong { (name) } ": "
+                    (flash.total.unwrap_or(0)) " row(s), "
+                    (flash.inserted.unwrap_or(0)) " new, "
+                    (flash.skipped.unwrap_or(0)) " duplicates."
+                }
+            }
             @if accounts.is_empty() {
-                p.empty { "No accounts yet. Create one with a SQL insert or via import." }
+                p.empty { "No accounts yet. Create one below." }
             } @else {
                 table.grid {
                     thead {
@@ -36,6 +75,8 @@ pub async fn accounts_page(State(state): State<AppState>) -> Result<Markup, WebE
                             th { "Currency" }
                             th.num { "Balance" }
                             th.num { "Transactions" }
+                            th { "Import" }
+                            th { "Actions" }
                         }
                     }
                     tbody {
@@ -45,13 +86,257 @@ pub async fn accounts_page(State(state): State<AppState>) -> Result<Markup, WebE
                     }
                 }
             }
+            section.new-account {
+                h2 { "New account" }
+                form method="post" action="/accounts" {
+                    label {
+                        "Name "
+                        input type="text" name="name" required placeholder="e.g. CIBC Dividend";
+                    }
+                    label {
+                        "Institution "
+                        input type="text" name="institution" required placeholder="e.g. CIBC";
+                    }
+                    label {
+                        "Kind "
+                        select name="kind" required {
+                            @for k in ACCOUNT_KINDS {
+                                option value=(k) { (k) }
+                            }
+                        }
+                    }
+                    label {
+                        "Currency "
+                        select name="currency" required {
+                            @for c in CURRENCIES {
+                                option value=(c.code()) { (c.code()) }
+                            }
+                        }
+                    }
+                    button type="submit" { "Create" }
+                }
+            }
         },
     ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewAccountForm {
+    pub name: String,
+    pub institution: String,
+    pub kind: String,
+    pub currency: String,
+}
+
+pub async fn create_account(
+    State(state): State<AppState>,
+    Form(form): Form<NewAccountForm>,
+) -> Result<Redirect, WebError> {
+    let name = form.name.trim();
+    let institution = form.institution.trim();
+    if name.is_empty() || institution.is_empty() {
+        return Err(WebError(anyhow::anyhow!(
+            "name and institution are required"
+        )));
+    }
+    let kind: AccountKind = form
+        .kind
+        .parse()
+        .map_err(|_| anyhow::anyhow!("unknown account kind {:?}", form.kind))?;
+    let currency: Currency = form
+        .currency
+        .parse()
+        .map_err(|_| anyhow::anyhow!("unknown currency {:?}", form.currency))?;
+
+    repo::create_account(&state.pool, name, institution, kind, currency).await?;
+
+    let qs = form_urlencoded::Serializer::new(String::new())
+        .append_pair("created", name)
+        .finish();
+    Ok(Redirect::to(&format!("/accounts?{qs}")))
+}
+
+pub async fn edit_account_page(
+    Path(account_id): Path<i64>,
+    State(state): State<AppState>,
+) -> Result<Markup, WebError> {
+    let acct = repo::get_account(&state.pool, AccountId(account_id))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("account {account_id} not found"))?;
+    let update_action = format!("/accounts/{}", acct.id.0);
+    Ok(layout(
+        "Edit account",
+        html! {
+            h1 { "Edit account" }
+            form.edit-account method="post" action=(update_action) {
+                label {
+                    "Name "
+                    input type="text" name="name" required value=(acct.name);
+                }
+                label {
+                    "Institution "
+                    input type="text" name="institution" required value=(acct.institution);
+                }
+                label {
+                    "Kind "
+                    select name="kind" required {
+                        @for k in ACCOUNT_KINDS {
+                            option value=(k) selected[*k == acct.kind] { (k) }
+                        }
+                    }
+                }
+                label {
+                    "Currency "
+                    select name="currency" required {
+                        @for c in CURRENCIES {
+                            option value=(c.code()) selected[*c == acct.currency] { (c.code()) }
+                        }
+                    }
+                }
+                button type="submit" { "Save" }
+                a href="/accounts" { "Cancel" }
+            }
+        },
+    ))
+}
+
+pub async fn update_account(
+    Path(account_id): Path<i64>,
+    State(state): State<AppState>,
+    Form(form): Form<NewAccountForm>,
+) -> Result<Redirect, WebError> {
+    let name = form.name.trim();
+    let institution = form.institution.trim();
+    if name.is_empty() || institution.is_empty() {
+        return Err(WebError(anyhow::anyhow!(
+            "name and institution are required"
+        )));
+    }
+    let kind: AccountKind = form
+        .kind
+        .parse()
+        .map_err(|_| anyhow::anyhow!("unknown account kind {:?}", form.kind))?;
+    let currency: Currency = form
+        .currency
+        .parse()
+        .map_err(|_| anyhow::anyhow!("unknown currency {:?}", form.currency))?;
+
+    let found = repo::update_account(
+        &state.pool,
+        AccountId(account_id),
+        name,
+        institution,
+        kind,
+        currency,
+    )
+    .await?;
+    if !found {
+        return Err(WebError(anyhow::anyhow!("account {account_id} not found")));
+    }
+
+    let qs = form_urlencoded::Serializer::new(String::new())
+        .append_pair("updated", name)
+        .finish();
+    Ok(Redirect::to(&format!("/accounts?{qs}")))
+}
+
+pub async fn delete_account(
+    Path(account_id): Path<i64>,
+    State(state): State<AppState>,
+) -> Result<Redirect, WebError> {
+    let acct = repo::get_account(&state.pool, AccountId(account_id))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("account {account_id} not found"))?;
+    let name = acct.name.clone();
+    let removed = repo::delete_account(&state.pool, acct.id).await?;
+    if !removed {
+        return Err(WebError(anyhow::anyhow!(
+            "account {account_id} disappeared mid-request"
+        )));
+    }
+    let qs = form_urlencoded::Serializer::new(String::new())
+        .append_pair("deleted", &name)
+        .finish();
+    Ok(Redirect::to(&format!("/accounts?{qs}")))
+}
+
+pub async fn import_into_account(
+    Path(account_id): Path<i64>,
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Result<Redirect, WebError> {
+    let mut source: Option<String> = None;
+    let mut file_bytes: Option<Vec<u8>> = None;
+    let mut file_name: Option<String> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| anyhow::anyhow!("read multipart: {e}"))?
+    {
+        match field.name() {
+            Some("source") => {
+                source = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("read source field: {e}"))?,
+                );
+            }
+            Some("file") => {
+                file_name = field.file_name().map(|s| s.to_string());
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("read file field: {e}"))?;
+                file_bytes = Some(bytes.to_vec());
+            }
+            _ => {}
+        }
+    }
+
+    let source = source.ok_or_else(|| anyhow::anyhow!("missing `source` field"))?;
+    let bytes = file_bytes.ok_or_else(|| anyhow::anyhow!("missing `file` field"))?;
+    if bytes.is_empty() {
+        return Err(WebError(anyhow::anyhow!("uploaded file is empty")));
+    }
+    let label = file_name.as_deref();
+
+    let acct = AccountId(account_id);
+    let summary = match source.as_str() {
+        "rogers" => crate::import::import_rogers_bytes(&state.pool, acct, &bytes, label).await?,
+        "cibc" => crate::import::import_cibc_bytes(&state.pool, acct, &bytes, label).await?,
+        other => return Err(WebError(anyhow::anyhow!("unknown source kind {other:?}"))),
+    };
+
+    // Look up the account name for the flash message so the user sees which
+    // account they just imported into.
+    let accounts = repo::list_accounts(&state.pool).await?;
+    let name = accounts
+        .iter()
+        .find(|a| a.id.0 == account_id)
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| format!("#{account_id}"));
+
+    let qs = form_urlencoded::Serializer::new(String::new())
+        .append_pair("imported", &name)
+        .append_pair("total", &summary.total.to_string())
+        .append_pair("inserted", &summary.inserted.to_string())
+        .append_pair("skipped", &summary.skipped_duplicates.to_string())
+        .finish();
+    Ok(Redirect::to(&format!("/accounts?{qs}")))
 }
 
 fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
     let balance = balances.get(&a.id.0).copied().unwrap_or(Decimal::ZERO);
     let tx_href = format!("/transactions?account_id={}", a.id.0);
+    let import_action = format!("/accounts/{}/import", a.id.0);
+    let edit_href = format!("/accounts/{}/edit", a.id.0);
+    let delete_action = format!("/accounts/{}/delete", a.id.0);
+    let confirm = format!(
+        "Delete {} and all its transactions? This cannot be undone.",
+        a.name
+    );
     html! {
         tr {
             td { (a.name) }
@@ -60,6 +345,22 @@ fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
             td { (a.currency.code()) }
             td.num { (format_money(balance, a.currency.code())) }
             td.num { a href=(tx_href) { "View" } }
+            td.import-cell {
+                form method="post" action=(import_action) enctype="multipart/form-data" {
+                    select name="source" required {
+                        option value="rogers" { "Rogers CSV" }
+                        option value="cibc" { "CIBC CSV" }
+                    }
+                    input type="file" name="file" accept=".csv,text/csv" required;
+                    button type="submit" { "Import" }
+                }
+            }
+            td.actions-cell {
+                a.btn href=(edit_href) { "Edit" }
+                form method="post" action=(delete_action) onsubmit=(format!("return confirm({:?})", confirm)) {
+                    button.btn.danger type="submit" { "Delete" }
+                }
+            }
         }
     }
 }
@@ -203,4 +504,19 @@ h1 { margin: 0 0 1rem; font-size: 1.25rem; }
 .empty { color: color-mix(in srgb, CanvasText 60%, transparent); }
 .filters { margin-bottom: 1rem; }
 .count { color: color-mix(in srgb, CanvasText 60%, transparent); margin-top: .5rem; font-size: .85rem; }
+.flash { padding: .5rem .75rem; border-radius: .25rem; background: color-mix(in srgb, var(--pos) 15%, transparent); border: 1px solid var(--pos); margin: 0 0 1rem; }
+.new-account { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid color-mix(in srgb, CanvasText 10%, transparent); }
+.new-account h2 { font-size: 1rem; margin: 0 0 .75rem; }
+.new-account form { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; }
+.new-account label { display: flex; flex-direction: column; font-size: .85rem; gap: .2rem; }
+.new-account input, .new-account select, .new-account button { font: inherit; padding: .3rem .5rem; }
+.edit-account { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; }
+.edit-account label { display: flex; flex-direction: column; font-size: .85rem; gap: .2rem; }
+.edit-account input, .edit-account select, .edit-account button { font: inherit; padding: .3rem .5rem; }
+.edit-account a { align-self: center; color: inherit; }
+.actions-cell { display: flex; gap: .4rem; align-items: center; }
+.actions-cell form { margin: 0; }
+.btn { font: inherit; padding: .25rem .55rem; border: 1px solid color-mix(in srgb, CanvasText 25%, transparent); border-radius: .25rem; background: Canvas; color: CanvasText; text-decoration: none; cursor: pointer; }
+.btn.danger { border-color: var(--neg); color: var(--neg); }
+.btn.danger:hover { background: color-mix(in srgb, var(--neg) 12%, transparent); }
 "#;

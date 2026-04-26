@@ -61,7 +61,14 @@ pub async fn import_rogers_csv(
     let file = std::fs::File::open(path)?;
     let rows = rogers::parse_csv(std::io::BufReader::new(file))?;
     let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
-    run_import(pool, account_id, "rogers_csv", path, &pending).await
+    run_import(
+        pool,
+        account_id,
+        "rogers_csv",
+        Some(&path.display().to_string()),
+        &pending,
+    )
+    .await
 }
 
 /// Read a CIBC credit-card CSV at `path` and insert its rows into
@@ -74,7 +81,42 @@ pub async fn import_cibc_csv(
     let file = std::fs::File::open(path)?;
     let rows = cibc::parse_csv(std::io::BufReader::new(file))?;
     let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
-    run_import(pool, account_id, "cibc_csv", path, &pending).await
+    run_import(
+        pool,
+        account_id,
+        "cibc_csv",
+        Some(&path.display().to_string()),
+        &pending,
+    )
+    .await
+}
+
+/// Parse a Rogers CSV from an in-memory byte slice (uploads, tests) and
+/// import it. `source_name` is recorded in `imports.file_path` as a label —
+/// typically the uploaded filename.
+pub async fn import_rogers_bytes(
+    pool: &SqlitePool,
+    account_id: AccountId,
+    bytes: &[u8],
+    source_name: Option<&str>,
+) -> Result<ImportSummary, ImportError> {
+    let rows = rogers::parse_csv(bytes)?;
+    let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
+    run_import(pool, account_id, "rogers_csv", source_name, &pending).await
+}
+
+/// Parse a CIBC CSV from an in-memory byte slice (uploads, tests) and
+/// import it. `source_name` is recorded in `imports.file_path` as a label —
+/// typically the uploaded filename.
+pub async fn import_cibc_bytes(
+    pool: &SqlitePool,
+    account_id: AccountId,
+    bytes: &[u8],
+    source_name: Option<&str>,
+) -> Result<ImportSummary, ImportError> {
+    let rows = cibc::parse_csv(bytes)?;
+    let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
+    run_import(pool, account_id, "cibc_csv", source_name, &pending).await
 }
 
 /// Open a transaction, dispatch to `import_pending_into`, commit on success.
@@ -82,13 +124,11 @@ async fn run_import(
     pool: &SqlitePool,
     account_id: AccountId,
     source_kind: &str,
-    path: &Path,
+    file_path: Option<&str>,
     rows: &[PendingInsert],
 ) -> Result<ImportSummary, ImportError> {
-    let path_str = path.display().to_string();
     let mut tx = pool.begin().await.map_err(StorageError::from)?;
-    let summary =
-        import_pending_into(&mut tx, account_id, source_kind, Some(&path_str), rows).await?;
+    let summary = import_pending_into(&mut tx, account_id, source_kind, file_path, rows).await?;
     tx.commit().await.map_err(StorageError::from)?;
     Ok(summary)
 }
@@ -213,7 +253,7 @@ mod tests {
     ) -> AccountId {
         let id: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES (?, ?, 'credit_card', ?)
+             VALUES (?, ?, 'CreditCard', ?)
              RETURNING id",
         )
         .bind(name)

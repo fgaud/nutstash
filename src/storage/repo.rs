@@ -115,6 +115,115 @@ pub async fn list_transactions(
         .collect()
 }
 
+/// Insert a new account and return its id. `name`/`institution` are stored
+/// verbatim after trimming. `kind` and `currency` are already validated by
+/// the `AccountKind` / `Currency` types.
+pub async fn create_account(
+    pool: &SqlitePool,
+    name: &str,
+    institution: &str,
+    kind: AccountKind,
+    currency: Currency,
+) -> Result<AccountId, StorageError> {
+    let id: i64 = sqlx::query(
+        "INSERT INTO accounts (name, institution, kind, currency)
+         VALUES (?, ?, ?, ?) RETURNING id",
+    )
+    .bind(name.trim())
+    .bind(institution.trim())
+    .bind(kind.to_string())
+    .bind(currency.code())
+    .fetch_one(pool)
+    .await?
+    .get(0);
+    Ok(AccountId(id))
+}
+
+/// Update an existing account's mutable fields. Returns `Ok(false)` if no
+/// row matched `id`.
+pub async fn update_account(
+    pool: &SqlitePool,
+    id: AccountId,
+    name: &str,
+    institution: &str,
+    kind: AccountKind,
+    currency: Currency,
+) -> Result<bool, StorageError> {
+    let result = sqlx::query(
+        "UPDATE accounts SET name = ?, institution = ?, kind = ?, currency = ?
+         WHERE id = ?",
+    )
+    .bind(name.trim())
+    .bind(institution.trim())
+    .bind(kind.to_string())
+    .bind(currency.code())
+    .bind(id.0)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Delete an account and all its transactions. `imports` rows are kept
+/// (their `transactions.import_id` foreign key is `ON DELETE SET NULL`), but
+/// we nuke them too so an account's import history isn't orphaned. Runs in
+/// a single transaction so a partial failure doesn't leave dangling state.
+pub async fn delete_account(pool: &SqlitePool, id: AccountId) -> Result<bool, StorageError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "DELETE FROM imports WHERE id IN (
+            SELECT DISTINCT import_id FROM transactions
+            WHERE account_id = ? AND import_id IS NOT NULL
+        )",
+    )
+    .bind(id.0)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM transactions WHERE account_id = ?")
+        .bind(id.0)
+        .execute(&mut *tx)
+        .await?;
+    let result = sqlx::query("DELETE FROM accounts WHERE id = ?")
+        .bind(id.0)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(result.rows_affected() == 1)
+}
+
+pub async fn get_account(
+    pool: &SqlitePool,
+    id: AccountId,
+) -> Result<Option<Account>, StorageError> {
+    let row = sqlx::query(
+        "SELECT id, name, institution, kind, currency, opened_at, closed_at
+         FROM accounts WHERE id = ?",
+    )
+    .bind(id.0)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+
+    let currency_str: String = row.get("currency");
+    let currency: Currency = currency_str
+        .parse()
+        .map_err(|_| StorageError::Decode(format!("unsupported currency {currency_str:?}")))?;
+    let kind_str: String = row.get("kind");
+    let kind: AccountKind = kind_str
+        .parse()
+        .map_err(|_| StorageError::Decode(format!("unknown account kind {kind_str:?}")))?;
+    let opened_at: Option<String> = row.get("opened_at");
+    let closed_at: Option<String> = row.get("closed_at");
+    Ok(Some(Account {
+        id: AccountId(row.get::<i64, _>("id")),
+        name: row.get("name"),
+        institution: row.get("institution"),
+        kind,
+        currency,
+        opened_at: parse_dt(opened_at.as_deref())?,
+        closed_at: parse_dt(closed_at.as_deref())?,
+    }))
+}
+
 pub async fn list_accounts(pool: &SqlitePool) -> Result<Vec<Account>, StorageError> {
     let rows = sqlx::query(
         "SELECT id, name, institution, kind, currency, opened_at, closed_at
@@ -184,17 +293,17 @@ mod tests {
     #[tokio::test]
     async fn list_accounts_returns_rows_sorted_by_name() {
         let pool = open_in_memory().await.unwrap();
-        insert_account(&pool, "Zeta", "CIBC", "checking", "CAD", None).await;
+        insert_account(&pool, "Zeta", "CIBC", "Cash", "CAD", None).await;
         insert_account(
             &pool,
             "Alpha",
             "Rogers",
-            "credit_card",
+            "CreditCard",
             "CAD",
             Some("2024-01-02T03:04:05Z"),
         )
         .await;
-        insert_account(&pool, "Middle", "Questrade", "brokerage", "USD", None).await;
+        insert_account(&pool, "Middle", "Questrade", "Brokerage", "USD", None).await;
 
         let got = list_accounts(&pool).await.unwrap();
         let names: Vec<_> = got.iter().map(|a| a.name.as_str()).collect();
@@ -222,7 +331,7 @@ mod tests {
         )
         .bind("A")
         .bind("X")
-        .bind("checking")
+        .bind("Cash")
         .bind("CAD")
         .bind("not-a-timestamp")
         .execute(&pool)
@@ -249,7 +358,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('A', 'B', 'credit_card', 'CAD') RETURNING id",
+             VALUES ('A', 'B', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -270,5 +379,85 @@ mod tests {
 
         let balances = account_balances(&pool).await.unwrap();
         assert_eq!(balances.get(&acct).copied(), Some(Decimal::new(700, 2)));
+    }
+
+    async fn row_count(pool: &SqlitePool, table: &str) -> i64 {
+        let (n,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        n
+    }
+
+    #[tokio::test]
+    async fn update_account_overwrites_mutable_fields() {
+        let pool = open_in_memory().await.unwrap();
+        let id = create_account(&pool, "Old", "CIBC", AccountKind::Cash, Currency::Cad)
+            .await
+            .unwrap();
+        let changed = update_account(
+            &pool,
+            id,
+            "New",
+            "Rogers",
+            AccountKind::CreditCard,
+            Currency::Usd,
+        )
+        .await
+        .unwrap();
+        assert!(changed);
+        let got = get_account(&pool, id).await.unwrap().unwrap();
+        assert_eq!(got.name, "New");
+        assert_eq!(got.institution, "Rogers");
+        assert!(matches!(got.kind, AccountKind::CreditCard));
+        assert_eq!(got.currency.code(), "USD");
+    }
+
+    #[tokio::test]
+    async fn update_account_returns_false_when_missing() {
+        let pool = open_in_memory().await.unwrap();
+        let changed = update_account(
+            &pool,
+            AccountId(999),
+            "X",
+            "Y",
+            AccountKind::Cash,
+            Currency::Cad,
+        )
+        .await
+        .unwrap();
+        assert!(!changed);
+    }
+
+    #[tokio::test]
+    async fn delete_account_removes_account_and_its_transactions() {
+        let pool = open_in_memory().await.unwrap();
+        let a = create_account(&pool, "A", "B", AccountKind::CreditCard, Currency::Cad)
+            .await
+            .unwrap();
+        let b = create_account(&pool, "B", "C", AccountKind::CreditCard, Currency::Cad)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO transactions (account_id, posted_at, amount, currency, description_raw)
+             VALUES (?, '2026-03-15T00:00:00Z', '1.00', 'CAD', 'a'),
+                    (?, '2026-03-15T00:00:00Z', '2.00', 'CAD', 'b')",
+        )
+        .bind(a.0)
+        .bind(b.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(delete_account(&pool, a).await.unwrap());
+        assert!(get_account(&pool, a).await.unwrap().is_none());
+        assert_eq!(row_count(&pool, "transactions").await, 1);
+        assert!(get_account(&pool, b).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn delete_account_returns_false_when_missing() {
+        let pool = open_in_memory().await.unwrap();
+        assert!(!delete_account(&pool, AccountId(999)).await.unwrap());
     }
 }

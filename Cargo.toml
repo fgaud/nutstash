@@ -29,7 +29,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Async / HTTP
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
-axum = "0.7"
+axum = { version = "0.7", features = ["multipart"] }
 tower-http = { version = "0.5", features = ["trace"] }
 maud = { version = "0.26", features = ["axum"] }
 
@@ -37,6 +37,7 @@ maud = { version = "0.26", features = ["axum"] }
 csv = "1"
 sha2 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
+form_urlencoded = "1"
 
 # DB
 sqlx = { version = "0.8", default-features = false, features = [
