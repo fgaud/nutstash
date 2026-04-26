@@ -302,6 +302,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn credit_card_charges_are_red_and_payments_are_green() {
+        // For a CreditCard account the CSVs store charges as positive (new
+        // debt → red) and payments/refunds as negative (money back → green).
+        let pool = open_in_memory().await.unwrap();
+        let (rogers, _cibc) = seed_data(&pool).await;
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, &format!("/transactions?account_id={rogers}")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // TEST CAFE: +12.34 on a CreditCard → red (neg class).
+        let cafe = body.find("TEST CAFE").expect("TEST CAFE row");
+        let cafe_tail = &body[cafe..];
+        let next_amount = cafe_tail.find("class=\"num").expect("amount cell");
+        assert!(
+            cafe_tail[next_amount..].starts_with("class=\"num neg\""),
+            "charge should be red: {}",
+            &cafe_tail[next_amount..next_amount + 40]
+        );
+
+        // AUTO PAYMENT: -500.00 on a CreditCard → green (pos class).
+        let pay = body.find("AUTO PAYMENT").expect("AUTO PAYMENT row");
+        let pay_tail = &body[pay..];
+        let pay_amount = pay_tail.find("class=\"num").expect("amount cell");
+        assert!(
+            pay_tail[pay_amount..].starts_with("class=\"num pos\""),
+            "payment should be green: {}",
+            &pay_tail[pay_amount..pay_amount + 40]
+        );
+    }
+
+    #[tokio::test]
+    async fn cash_account_colors_match_sign() {
+        // Asset account: positive → green, negative → red.
+        let pool = open_in_memory().await.unwrap();
+        let cash: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        sqlx::query(
+            "INSERT INTO transactions (account_id, posted_at, amount, currency, description_raw)
+             VALUES (?, '2026-04-01T00:00:00Z', '250.00', 'CAD', 'DEPOSIT'),
+                    (?, '2026-04-02T00:00:00Z', '-40.00', 'CAD', 'WITHDRAWAL')",
+        )
+        .bind(cash)
+        .bind(cash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, &format!("/transactions?account_id={cash}")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let deposit = body.find("DEPOSIT").unwrap();
+        let tail = &body[deposit..];
+        let amt = tail.find("class=\"num").unwrap();
+        assert!(
+            tail[amt..].starts_with("class=\"num pos\""),
+            "deposit should be green: {}",
+            &tail[amt..amt + 40]
+        );
+
+        let withdraw = body.find("WITHDRAWAL").unwrap();
+        let tail = &body[withdraw..];
+        let amt = tail.find("class=\"num").unwrap();
+        assert!(
+            tail[amt..].starts_with("class=\"num neg\""),
+            "withdrawal should be red: {}",
+            &tail[amt..amt + 40]
+        );
+    }
+
+    #[tokio::test]
     async fn transactions_page_shows_empty_state_when_no_rows() {
         let pool = open_in_memory().await.unwrap();
         let app = router(AppState {

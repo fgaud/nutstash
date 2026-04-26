@@ -13,6 +13,7 @@ pub struct TransactionListItem {
     pub id: i64,
     pub account_id: AccountId,
     pub account_name: String,
+    pub account_kind: AccountKind,
     pub posted_at: OffsetDateTime,
     pub amount: Decimal,
     pub currency: Currency,
@@ -72,8 +73,8 @@ pub async fn list_transactions(
     // One query handles both the filtered and unfiltered case: a NULL bind
     // short-circuits the account filter.
     let rows = sqlx::query(
-        "SELECT t.id, t.account_id, a.name AS account_name, t.posted_at,
-                CAST(t.amount AS TEXT) AS amount, t.currency,
+        "SELECT t.id, t.account_id, a.name AS account_name, a.kind AS account_kind,
+                t.posted_at, CAST(t.amount AS TEXT) AS amount, t.currency,
                 t.description_raw, t.merchant, t.memo
          FROM transactions t
          JOIN accounts a ON a.id = t.account_id
@@ -92,6 +93,10 @@ pub async fn list_transactions(
             let currency: Currency = currency_str.parse().map_err(|_| {
                 StorageError::Decode(format!("unsupported currency {currency_str:?}"))
             })?;
+            let kind_str: String = row.get("account_kind");
+            let account_kind: AccountKind = kind_str
+                .parse()
+                .map_err(|_| StorageError::Decode(format!("unknown account kind {kind_str:?}")))?;
             let amount_str: String = row.get("amount");
             let amount: Decimal = amount_str
                 .parse()
@@ -104,6 +109,7 @@ pub async fn list_transactions(
                 id: row.get("id"),
                 account_id: AccountId(row.get::<i64, _>("account_id")),
                 account_name: row.get("account_name"),
+                account_kind,
                 posted_at,
                 amount,
                 currency,

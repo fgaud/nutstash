@@ -471,11 +471,15 @@ pub async fn transactions_page(
 
 fn transaction_row(t: &TransactionListItem) -> Markup {
     let date = t.posted_at.date();
-    let amount_class = if t.amount.is_sign_negative() {
-        "num neg"
-    } else {
-        "num pos"
+    // For asset accounts (Cash, Brokerage) a positive amount means money in →
+    // green. For liability accounts (CreditCard) the CSVs store charges as
+    // positive (new debt, red) and payments/refunds as negative (money back,
+    // green) — so the sign-to-color mapping is inverted.
+    let inflow = match t.account_kind {
+        AccountKind::CreditCard => t.amount.is_sign_negative(),
+        AccountKind::Cash | AccountKind::Brokerage => !t.amount.is_sign_negative(),
     };
+    let amount_class = if inflow { "num pos" } else { "num neg" };
     html! {
         tr {
             td { (date) }
