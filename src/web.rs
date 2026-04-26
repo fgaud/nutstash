@@ -274,26 +274,27 @@ pub async fn import_into_account(
     let mut source: Option<String> = None;
     let mut files: Vec<(Option<String>, Vec<u8>)> = Vec::new();
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| anyhow::anyhow!("read multipart: {e}"))?
-    {
+    // Any failure reading the multipart body (including the body-size limit
+    // being exceeded, or the browser closing the connection mid-upload) is
+    // converted to a flash redirect rather than a 500, so the user gets a
+    // readable banner on /accounts instead of a blank page.
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => return Ok(import_error_redirect(&format_upload_err(&e))),
+        };
         match field.name() {
-            Some("source") => {
-                source = Some(
-                    field
-                        .text()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("read source field: {e}"))?,
-                );
-            }
+            Some("source") => match field.text().await {
+                Ok(t) => source = Some(t),
+                Err(e) => return Ok(import_error_redirect(&format_upload_err(&e))),
+            },
             Some("file") => {
                 let name = field.file_name().map(|s| s.to_string());
-                let bytes = field
-                    .bytes()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("read file field: {e}"))?;
+                let bytes = match field.bytes().await {
+                    Ok(b) => b,
+                    Err(e) => return Ok(import_error_redirect(&format_upload_err(&e))),
+                };
                 if !bytes.is_empty() {
                     files.push((name, bytes.to_vec()));
                 }
@@ -302,7 +303,9 @@ pub async fn import_into_account(
         }
     }
 
-    let source = source.ok_or_else(|| anyhow::anyhow!("missing `source` field"))?;
+    let Some(source) = source else {
+        return Ok(import_error_redirect("missing `source` field"));
+    };
     if files.is_empty() {
         return Ok(import_error_redirect("no file uploaded"));
     }
@@ -316,6 +319,10 @@ pub async fn import_into_account(
             }
             "cibc" => {
                 crate::import::import_cibc_bytes(&state.pool, acct, bytes, label.as_deref()).await
+            }
+            "rogers_pdf" => {
+                crate::import::import_rogers_pdf_bytes(&state.pool, acct, bytes, label.as_deref())
+                    .await
             }
             other => return Ok(import_error_redirect(&format!("unknown source {other:?}"))),
         };
@@ -361,6 +368,18 @@ fn import_error_redirect(msg: &str) -> Redirect {
     Redirect::to(&format!("/accounts?{qs}"))
 }
 
+/// Multipart errors from axum are terse ("Error parsing multipart/form-data
+/// request") and don't identify the cause. The most common cause here is the
+/// body-size limit being exceeded, so name it explicitly in the flash.
+fn format_upload_err(e: &axum::extract::multipart::MultipartError) -> String {
+    let status = e.status();
+    if status == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+        "upload too large — try importing fewer files at once".to_string()
+    } else {
+        format!("could not read upload: {e}")
+    }
+}
+
 fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
     let raw = balances.get(&a.id.0).copied().unwrap_or(Decimal::ZERO);
     // Show the balance from the account holder's perspective: positive means
@@ -398,8 +417,9 @@ fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
                     select name="source" required {
                         option value="rogers" { "Rogers CSV" }
                         option value="cibc" { "CIBC CSV" }
+                        option value="rogers_pdf" { "Rogers PDF statement" }
                     }
-                    input type="file" name="file" accept=".csv,text/csv" multiple required;
+                    input type="file" name="file" accept=".csv,text/csv,.pdf,application/pdf" multiple required;
                     button type="submit" { "Import" }
                 }
             }

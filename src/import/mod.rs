@@ -1,5 +1,8 @@
 pub mod cibc;
 pub mod rogers;
+pub mod rogers_pdf;
+
+pub use rogers_pdf::{import_rogers_pdf, import_rogers_pdf_bytes};
 
 use std::path::Path;
 

@@ -38,6 +38,7 @@ csv = "1"
 sha2 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 form_urlencoded = "1"
+pdf-extract = "0.10"
 
 # DB
 sqlx = { version = "0.8", default-features = false, features = [

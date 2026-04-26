@@ -1,11 +1,17 @@
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use sqlx::SqlitePool;
+
+/// Upper bound on a single multipart upload. Rogers PDF statements are
+/// ~700KB each; the form allows multiple files, and multipart envelopes add
+/// overhead on top. 128 MiB covers several years of PDFs in one submission
+/// while still refusing absurd uploads.
+const UPLOAD_BODY_LIMIT: usize = 128 * 1024 * 1024;
 
 use crate::storage;
 use crate::Account;
@@ -28,7 +34,10 @@ pub fn router(state: AppState) -> Router {
         .route("/accounts/:id", post(web::update_account))
         .route("/accounts/:id/edit", get(web::edit_account_page))
         .route("/accounts/:id/delete", post(web::delete_account))
-        .route("/accounts/:id/import", post(web::import_into_account))
+        .route(
+            "/accounts/:id/import",
+            post(web::import_into_account).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
+        )
         .route("/transactions", get(web::transactions_page))
         .with_state(state)
 }
@@ -792,6 +801,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count.0, 0);
+    }
+
+    #[tokio::test]
+    async fn accounts_page_offers_rogers_pdf_option_and_accepts_pdfs() {
+        let pool = open_in_memory().await.unwrap();
+        seed_data(&pool).await;
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, "/accounts").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"value="rogers_pdf""#),
+            "rogers_pdf dropdown option missing; body: {body}"
+        );
+        assert!(body.contains(".pdf"), ".pdf accept missing; body: {body}");
+        assert!(
+            body.contains("application/pdf"),
+            "application/pdf accept missing; body: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_upload_rogers_pdf_with_bad_bytes_redirects_with_flash() {
+        // We don't synthesize PDFs in tests; feed bytes that aren't a PDF
+        // and expect the parse failure to surface as an error flash rather
+        // than a 500.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let app = router(AppState {
+            pool: Arc::new(pool.clone()),
+        });
+
+        let boundary = "----nutstashboundary";
+        let body = multipart_body(boundary, "rogers_pdf", "not-a-pdf.pdf", b"not a pdf");
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/accounts/{acct}/import"))
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let location = res.headers().get("location").unwrap().to_str().unwrap();
+        assert!(location.starts_with("/accounts?error="), "loc: {location}");
+        assert!(
+            location.contains("not-a-pdf.pdf"),
+            "error flash should name the offending file; loc: {location}"
+        );
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use nutstash::account::AccountId;
 use nutstash::http::{router, AppState};
-use nutstash::import::{import_cibc_csv, import_rogers_csv};
+use nutstash::import::{import_cibc_csv, import_rogers_csv, import_rogers_pdf};
 use sqlx::SqlitePool;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
@@ -61,6 +61,14 @@ enum ImportSource {
         #[arg(long)]
         account_id: i64,
         /// Path to the CSV file.
+        file: PathBuf,
+    },
+    /// Import a Rogers Bank credit-card PDF statement.
+    RogersPdf {
+        /// Target account id. Must be an existing CAD account.
+        #[arg(long)]
+        account_id: i64,
+        /// Path to the PDF file.
         file: PathBuf,
     },
 }
@@ -172,6 +180,18 @@ async fn run(cmd: Command, pool: &SqlitePool, out: &mut dyn Write) -> anyhow::Re
             writeln!(
                 out,
                 "cibc: total={} inserted={} skipped_duplicates={}",
+                summary.total, summary.inserted, summary.skipped_duplicates
+            )?;
+        }
+        Command::Import {
+            source: ImportSource::RogersPdf { account_id, file },
+        } => {
+            let summary = import_rogers_pdf(pool, AccountId(account_id), &file)
+                .await
+                .with_context(|| format!("import rogers pdf {}", file.display()))?;
+            writeln!(
+                out,
+                "rogers_pdf: total={} inserted={} skipped_duplicates={}",
                 summary.total, summary.inserted, summary.skipped_duplicates
             )?;
         }
