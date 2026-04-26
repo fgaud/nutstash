@@ -1,7 +1,9 @@
+pub mod cibc;
 pub mod rogers;
 
 use std::path::Path;
 
+use rust_decimal::Decimal;
 use sqlx::sqlite::SqliteConnection;
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
@@ -37,6 +39,18 @@ pub struct ImportSummary {
     pub skipped_duplicates: usize,
 }
 
+/// Importer-neutral view of one row to insert into `transactions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingInsert {
+    pub(crate) account_id: AccountId,
+    pub(crate) posted_at_rfc3339: String,
+    pub(crate) amount: Decimal,
+    pub(crate) description_raw: String,
+    pub(crate) merchant: Option<String>,
+    pub(crate) memo: String,
+    pub(crate) source_row_hash: String,
+}
+
 /// Read a Rogers Bank CSV at `path` and insert its rows into `account_id`,
 /// skipping rows that are already present (same `source_row_hash`).
 pub async fn import_rogers_csv(
@@ -46,22 +60,48 @@ pub async fn import_rogers_csv(
 ) -> Result<ImportSummary, ImportError> {
     let file = std::fs::File::open(path)?;
     let rows = rogers::parse_csv(std::io::BufReader::new(file))?;
-    let path_str = path.display().to_string();
+    let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
+    run_import(pool, account_id, "rogers_csv", path, &pending).await
+}
 
+/// Read a CIBC credit-card CSV at `path` and insert its rows into
+/// `account_id`, skipping rows that are already present.
+pub async fn import_cibc_csv(
+    pool: &SqlitePool,
+    account_id: AccountId,
+    path: &Path,
+) -> Result<ImportSummary, ImportError> {
+    let file = std::fs::File::open(path)?;
+    let rows = cibc::parse_csv(std::io::BufReader::new(file))?;
+    let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
+    run_import(pool, account_id, "cibc_csv", path, &pending).await
+}
+
+/// Open a transaction, dispatch to `import_pending_into`, commit on success.
+async fn run_import(
+    pool: &SqlitePool,
+    account_id: AccountId,
+    source_kind: &str,
+    path: &Path,
+    rows: &[PendingInsert],
+) -> Result<ImportSummary, ImportError> {
+    let path_str = path.display().to_string();
     let mut tx = pool.begin().await.map_err(StorageError::from)?;
-    let summary = import_rogers_into(&mut tx, account_id, &rows, Some(&path_str)).await?;
+    let summary =
+        import_pending_into(&mut tx, account_id, source_kind, Some(&path_str), rows).await?;
     tx.commit().await.map_err(StorageError::from)?;
     Ok(summary)
 }
 
-/// Core import logic. Runs inside a caller-provided transaction so the
-/// account-currency check and all inserts see the same snapshot, and so
-/// any failure mid-loop rolls back the `imports` row too.
-async fn import_rogers_into(
+/// Core import loop, shared by all importers. Runs inside a caller-provided
+/// transaction so the account-currency check and every row insert share the
+/// same snapshot — any failure mid-loop rolls back the `imports` row too.
+async fn import_pending_into(
     conn: &mut SqliteConnection,
     account_id: AccountId,
-    rows: &[rogers::RogersRow],
+    source_kind: &str,
     file_path: Option<&str>,
+    rows: &[PendingInsert],
 ) -> Result<ImportSummary, ImportError> {
     require_account_currency(conn, account_id, Currency::Cad).await?;
 
@@ -69,7 +109,7 @@ async fn import_rogers_into(
         "INSERT INTO imports (source_kind, file_path, row_count, status)
          VALUES (?, ?, ?, 'completed') RETURNING id",
     )
-    .bind("rogers_csv")
+    .bind(source_kind)
     .bind(file_path)
     .bind(rows.len() as i64)
     .fetch_one(&mut *conn)
@@ -80,8 +120,7 @@ async fn import_rogers_into(
     let mut inserted = 0usize;
     let mut skipped = 0usize;
 
-    for row in rows {
-        let ins = row.to_insert(account_id);
+    for ins in rows {
         // ON CONFLICT uses the partial UNIQUE index on (account_id, source_row_hash).
         let result = sqlx::query(
             "INSERT INTO transactions
@@ -156,13 +195,29 @@ mod tests {
     use tempfile::NamedTempFile;
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/rogers_sample.csv");
+    const CIBC_FIXTURE: &str = include_str!("../../tests/fixtures/cibc_sample.csv");
 
     async fn make_rogers_account(pool: &SqlitePool, currency: &str) -> AccountId {
+        make_account(pool, "Rogers WE", "Rogers Bank", currency).await
+    }
+
+    async fn make_cibc_account(pool: &SqlitePool, currency: &str) -> AccountId {
+        make_account(pool, "CIBC Dividend", "CIBC", currency).await
+    }
+
+    async fn make_account(
+        pool: &SqlitePool,
+        name: &str,
+        institution: &str,
+        currency: &str,
+    ) -> AccountId {
         let id: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Rogers WE', 'Rogers Bank', 'credit_card', ?)
+             VALUES (?, ?, 'credit_card', ?)
              RETURNING id",
         )
+        .bind(name)
+        .bind(institution)
         .bind(currency)
         .fetch_one(pool)
         .await
@@ -312,9 +367,11 @@ mod tests {
 
         let mut tx = pool.begin().await.unwrap();
         let rows = rogers::parse_csv(FIXTURE.as_bytes()).unwrap();
-        let summary = import_rogers_into(&mut tx, acct, &rows, Some("ephemeral.csv"))
-            .await
-            .unwrap();
+        let pending: Vec<_> = rows.iter().map(|r| r.to_pending(acct)).collect();
+        let summary =
+            import_pending_into(&mut tx, acct, "rogers_csv", Some("ephemeral.csv"), &pending)
+                .await
+                .unwrap();
         assert_eq!(summary.inserted, 4);
         tx.rollback().await.unwrap();
 
@@ -328,5 +385,127 @@ mod tests {
             .unwrap();
         assert_eq!(imports.0, 0, "rolled-back imports row must not persist");
         assert_eq!(txns.0, 0, "rolled-back transactions must not persist");
+    }
+
+    #[tokio::test]
+    async fn cibc_import_inserts_all_rows_first_time() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_cibc_account(&pool, "CAD").await;
+        let csv = write_temp_csv(CIBC_FIXTURE);
+
+        let summary = import_cibc_csv(&pool, acct, csv.path()).await.unwrap();
+        assert_eq!(
+            summary,
+            ImportSummary {
+                total: 4,
+                inserted: 4,
+                skipped_duplicates: 0,
+            }
+        );
+
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count.0, 4);
+
+        let source_kind: (String,) = sqlx::query_as("SELECT source_kind FROM imports")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(source_kind.0, "cibc_csv");
+    }
+
+    #[tokio::test]
+    async fn cibc_reimport_is_idempotent() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_cibc_account(&pool, "CAD").await;
+        let csv = write_temp_csv(CIBC_FIXTURE);
+
+        import_cibc_csv(&pool, acct, csv.path()).await.unwrap();
+        let second = import_cibc_csv(&pool, acct, csv.path()).await.unwrap();
+        assert_eq!(
+            second,
+            ImportSummary {
+                total: 4,
+                inserted: 0,
+                skipped_duplicates: 4,
+            }
+        );
+
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count.0, 4);
+    }
+
+    #[tokio::test]
+    async fn cibc_rejects_account_with_wrong_currency() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_cibc_account(&pool, "USD").await;
+        let csv = write_temp_csv(CIBC_FIXTURE);
+
+        let err = import_cibc_csv(&pool, acct, csv.path()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImportError::CurrencyMismatch {
+                    expected: Currency::Cad,
+                    actual: Currency::Usd,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cibc_rollback_discards_imports_row_and_transactions() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_cibc_account(&pool, "CAD").await;
+
+        let mut tx = pool.begin().await.unwrap();
+        let rows = cibc::parse_csv(CIBC_FIXTURE.as_bytes()).unwrap();
+        let pending: Vec<_> = rows.iter().map(|r| r.to_pending(acct)).collect();
+        let summary =
+            import_pending_into(&mut tx, acct, "cibc_csv", Some("ephemeral.csv"), &pending)
+                .await
+                .unwrap();
+        assert_eq!(summary.inserted, 4);
+        tx.rollback().await.unwrap();
+
+        let imports: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM imports")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let txns: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(imports.0, 0);
+        assert_eq!(txns.0, 0);
+    }
+
+    #[tokio::test]
+    async fn cibc_description_stored_as_description_raw_with_null_merchant() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_cibc_account(&pool, "CAD").await;
+        let csv = write_temp_csv(CIBC_FIXTURE);
+        import_cibc_csv(&pool, acct, csv.path()).await.unwrap();
+
+        let row: (String, Option<String>) = sqlx::query_as(
+            "SELECT description_raw, merchant
+             FROM transactions
+             WHERE account_id = ?
+             ORDER BY posted_at DESC
+             LIMIT 1",
+        )
+        .bind(acct.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "TEST CAFE VANCOUVER, BC");
+        assert_eq!(row.1, None, "CIBC has no merchant column");
     }
 }

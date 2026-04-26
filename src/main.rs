@@ -7,7 +7,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use nutstash::account::AccountId;
 use nutstash::http::{router, AppState};
-use nutstash::import::import_rogers_csv;
+use nutstash::import::{import_cibc_csv, import_rogers_csv};
 use sqlx::SqlitePool;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
@@ -42,6 +42,14 @@ enum Command {
 enum ImportSource {
     /// Import a Rogers Bank credit-card CSV export.
     Rogers {
+        /// Target account id. Must be an existing CAD account.
+        #[arg(long)]
+        account_id: i64,
+        /// Path to the CSV file.
+        file: PathBuf,
+    },
+    /// Import a CIBC credit-card CSV export (headerless).
+    Cibc {
         /// Target account id. Must be an existing CAD account.
         #[arg(long)]
         account_id: i64,
@@ -103,6 +111,18 @@ async fn run(cmd: Command, pool: &SqlitePool, out: &mut dyn Write) -> anyhow::Re
                 summary.total, summary.inserted, summary.skipped_duplicates
             )?;
         }
+        Command::Import {
+            source: ImportSource::Cibc { account_id, file },
+        } => {
+            let summary = import_cibc_csv(pool, AccountId(account_id), &file)
+                .await
+                .with_context(|| format!("import cibc csv {}", file.display()))?;
+            writeln!(
+                out,
+                "cibc: total={} inserted={} skipped_duplicates={}",
+                summary.total, summary.inserted, summary.skipped_duplicates
+            )?;
+        }
     }
     Ok(())
 }
@@ -113,19 +133,21 @@ mod tests {
     use nutstash::storage::open_in_memory;
     use sqlx::Row;
 
-    fn fixture_path() -> PathBuf {
+    fn fixture_path(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
             .join("fixtures")
-            .join("rogers_sample.csv")
+            .join(name)
     }
 
-    async fn seed_account(pool: &SqlitePool, currency: &str) -> i64 {
+    async fn seed_account(pool: &SqlitePool, name: &str, institution: &str, currency: &str) -> i64 {
         sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Rogers WE', 'Rogers Bank', 'credit_card', ?)
+             VALUES (?, ?, 'credit_card', ?)
              RETURNING id",
         )
+        .bind(name)
+        .bind(institution)
         .bind(currency)
         .fetch_one(pool)
         .await
@@ -133,19 +155,26 @@ mod tests {
         .get(0)
     }
 
-    fn import_cmd(account_id: i64, file: PathBuf) -> Command {
+    fn rogers_cmd(account_id: i64, file: PathBuf) -> Command {
         Command::Import {
             source: ImportSource::Rogers { account_id, file },
+        }
+    }
+
+    fn cibc_cmd(account_id: i64, file: PathBuf) -> Command {
+        Command::Import {
+            source: ImportSource::Cibc { account_id, file },
         }
     }
 
     #[tokio::test]
     async fn import_rogers_prints_summary_and_is_idempotent() {
         let pool = open_in_memory().await.unwrap();
-        let acct = seed_account(&pool, "CAD").await;
+        let acct = seed_account(&pool, "Rogers WE", "Rogers Bank", "CAD").await;
+        let file = fixture_path("rogers_sample.csv");
 
         let mut out = Vec::<u8>::new();
-        run(import_cmd(acct, fixture_path()), &pool, &mut out)
+        run(rogers_cmd(acct, file.clone()), &pool, &mut out)
             .await
             .unwrap();
         let stdout = String::from_utf8(out).unwrap();
@@ -154,9 +183,7 @@ mod tests {
         assert!(stdout.contains("skipped_duplicates=0"), "stdout: {stdout}");
 
         let mut out2 = Vec::<u8>::new();
-        run(import_cmd(acct, fixture_path()), &pool, &mut out2)
-            .await
-            .unwrap();
+        run(rogers_cmd(acct, file), &pool, &mut out2).await.unwrap();
         let stdout2 = String::from_utf8(out2).unwrap();
         assert!(stdout2.contains("inserted=0"), "stdout: {stdout2}");
         assert!(
@@ -170,10 +197,39 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
 
         let mut out = Vec::<u8>::new();
-        let err = run(import_cmd(42, fixture_path()), &pool, &mut out)
-            .await
-            .unwrap_err();
+        let err = run(
+            rogers_cmd(42, fixture_path("rogers_sample.csv")),
+            &pool,
+            &mut out,
+        )
+        .await
+        .unwrap_err();
         let chain = format!("{err:#}");
         assert!(chain.contains("account 42 not found"), "chain: {chain}");
+    }
+
+    #[tokio::test]
+    async fn import_cibc_prints_summary_and_is_idempotent() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = seed_account(&pool, "CIBC Dividend", "CIBC", "CAD").await;
+        let file = fixture_path("cibc_sample.csv");
+
+        let mut out = Vec::<u8>::new();
+        run(cibc_cmd(acct, file.clone()), &pool, &mut out)
+            .await
+            .unwrap();
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(stdout.contains("cibc: total=4"), "stdout: {stdout}");
+        assert!(stdout.contains("inserted=4"), "stdout: {stdout}");
+        assert!(stdout.contains("skipped_duplicates=0"), "stdout: {stdout}");
+
+        let mut out2 = Vec::<u8>::new();
+        run(cibc_cmd(acct, file), &pool, &mut out2).await.unwrap();
+        let stdout2 = String::from_utf8(out2).unwrap();
+        assert!(stdout2.contains("inserted=0"), "stdout: {stdout2}");
+        assert!(
+            stdout2.contains("skipped_duplicates=4"),
+            "stdout: {stdout2}"
+        );
     }
 }

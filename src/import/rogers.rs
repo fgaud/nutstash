@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use time::macros::format_description;
 use time::Date;
 
-use super::ImportError;
+use super::{ImportError, PendingInsert};
 use crate::account::AccountId;
 
 /// One row of a Rogers Bank credit-card CSV export.
@@ -106,21 +106,10 @@ fn normalize(raw: RawRogersRow, row_num: usize) -> Result<RogersRow, ImportError
     })
 }
 
-/// Values ready to write into `transactions`. Currency comes from the account,
-/// not the CSV (Rogers exports no currency column).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RogersInsert {
-    pub(crate) account_id: AccountId,
-    pub(crate) posted_at_rfc3339: String,
-    pub(crate) amount: Decimal,
-    pub(crate) description_raw: String,
-    pub(crate) merchant: Option<String>,
-    pub(crate) memo: String,
-    pub(crate) source_row_hash: String,
-}
-
 impl RogersRow {
-    pub(crate) fn to_insert(&self, account_id: AccountId) -> RogersInsert {
+    /// Build the neutral `PendingInsert` from this row. Currency comes from
+    /// the account, not the CSV (Rogers exports no currency column).
+    pub(crate) fn to_pending(&self, account_id: AccountId) -> PendingInsert {
         let mut h = Sha256::new();
         h.update(self.date.to_string().as_bytes());
         h.update(b"|");
@@ -141,10 +130,9 @@ impl RogersRow {
         // actually affected the balance). Midnight UTC keeps the column
         // deterministic; we only care about the date in this project.
         let posted_at_rfc3339 = format!("{}T00:00:00Z", self.posted_date);
-
         let memo = format!("card ****{} ({})", self.card_last4, self.name_on_card);
 
-        RogersInsert {
+        PendingInsert {
             account_id,
             posted_at_rfc3339,
             amount: self.amount,
@@ -244,10 +232,10 @@ mod tests {
     }
 
     #[test]
-    fn to_insert_is_deterministic_and_fields_are_mapped() {
+    fn to_pending_is_deterministic_and_fields_are_mapped() {
         let rows = parse_csv(FIXTURE.as_bytes()).unwrap();
-        let a = rows[0].to_insert(AccountId(7));
-        let b = rows[0].to_insert(AccountId(7));
+        let a = rows[0].to_pending(AccountId(7));
+        let b = rows[0].to_pending(AccountId(7));
         assert_eq!(a, b, "same row must produce same insert");
 
         assert_eq!(a.account_id, AccountId(7));
@@ -262,25 +250,25 @@ mod tests {
     #[test]
     fn source_row_hash_differs_when_any_key_field_changes() {
         let rows = parse_csv(FIXTURE.as_bytes()).unwrap();
-        let base = rows[0].to_insert(AccountId(1)).source_row_hash;
+        let base = rows[0].to_pending(AccountId(1)).source_row_hash;
 
         let mut diff_amount = rows[0].clone();
         diff_amount.amount = Decimal::new(1235, 2);
-        assert_ne!(base, diff_amount.to_insert(AccountId(1)).source_row_hash);
+        assert_ne!(base, diff_amount.to_pending(AccountId(1)).source_row_hash);
 
         let mut diff_ref = rows[0].clone();
         diff_ref.reference = Some("different".into());
-        assert_ne!(base, diff_ref.to_insert(AccountId(1)).source_row_hash);
+        assert_ne!(base, diff_ref.to_pending(AccountId(1)).source_row_hash);
 
         let mut diff_card = rows[0].clone();
         diff_card.card_last4 = "9999".into();
-        assert_ne!(base, diff_card.to_insert(AccountId(1)).source_row_hash);
+        assert_ne!(base, diff_card.to_pending(AccountId(1)).source_row_hash);
     }
 
     #[test]
     fn auto_payment_without_reference_still_hashes() {
         let rows = parse_csv(FIXTURE.as_bytes()).unwrap();
-        let ins = rows[3].to_insert(AccountId(1));
+        let ins = rows[3].to_pending(AccountId(1));
         assert_eq!(ins.source_row_hash.len(), 64);
         assert_eq!(ins.memo, "card ****1111 (TESTER ONE)");
         assert_eq!(ins.description_raw, "AUTO PAYMENT-THANK-YOU");
