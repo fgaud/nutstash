@@ -362,7 +362,21 @@ fn import_error_redirect(msg: &str) -> Redirect {
 }
 
 fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
-    let balance = balances.get(&a.id.0).copied().unwrap_or(Decimal::ZERO);
+    let raw = balances.get(&a.id.0).copied().unwrap_or(Decimal::ZERO);
+    // Show the balance from the account holder's perspective: positive means
+    // "you have this much", negative means "you owe / overdrawn". For a
+    // CreditCard the CSV sum runs positive when you owe money, so flip it.
+    let display = match a.kind {
+        AccountKind::CreditCard => -raw,
+        AccountKind::Cash | AccountKind::Brokerage => raw,
+    };
+    let balance_class = if display.is_zero() {
+        "num"
+    } else if display.is_sign_negative() {
+        "num neg"
+    } else {
+        "num pos"
+    };
     let tx_href = format!("/transactions?account_id={}", a.id.0);
     let import_action = format!("/accounts/{}/import", a.id.0);
     let edit_href = format!("/accounts/{}/edit", a.id.0);
@@ -377,7 +391,7 @@ fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
             td { (a.institution) }
             td { (a.kind) }
             td { (a.currency.code()) }
-            td.num { (format_money(balance, a.currency.code())) }
+            td class=(balance_class) { (format_money(display, a.currency.code())) }
             td.num { a href=(tx_href) { "View" } }
             td.import-cell {
                 form method="post" action=(import_action) enctype="multipart/form-data" {

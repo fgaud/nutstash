@@ -265,9 +265,49 @@ mod tests {
         assert!(body.contains("Accounts"), "body: {body}");
         assert!(body.contains("Rogers WE"), "body: {body}");
         assert!(body.contains("CIBC Dividend"), "body: {body}");
-        // Rogers: 12.34 + (-500.00) = -487.66
-        assert!(body.contains("-487.66 CAD"), "body: {body}");
+        // Rogers CSV sum = 12.34 + (-500.00) = -487.66. Inverted for the
+        // CreditCard holder: they're in credit $487.66, shown green.
+        assert!(body.contains("487.66 CAD"), "body: {body}");
+        assert!(!body.contains("-487.66 CAD"), "body: {body}");
         assert!(body.contains("100.00 CAD"), "body: {body}");
+    }
+
+    #[tokio::test]
+    async fn credit_card_balance_flips_sign_and_color() {
+        // A CC with a positive CSV sum means the user owes money.
+        let pool = open_in_memory().await.unwrap();
+        let cc: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Owed', 'CIBC', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        sqlx::query(
+            "INSERT INTO transactions (account_id, posted_at, amount, currency, description_raw)
+             VALUES (?, '2026-04-10T00:00:00Z', '150.00', 'CAD', 'BIG CHARGE')",
+        )
+        .bind(cc)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, "/accounts").await;
+        assert_eq!(status, StatusCode::OK);
+        // Owed $150 shows as -150.00 with neg (red).
+        assert!(body.contains("-150.00 CAD"), "body: {body}");
+        let owed = body.find("Owed").unwrap();
+        let tail = &body[owed..];
+        let amt = tail.find("class=\"num").unwrap();
+        assert!(
+            tail[amt..].starts_with("class=\"num neg\""),
+            "owed balance should be red: {}",
+            &tail[amt..amt + 40]
+        );
     }
 
     #[tokio::test]
