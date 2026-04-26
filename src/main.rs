@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -36,6 +36,13 @@ enum Command {
         #[command(subcommand)]
         source: ImportSource,
     },
+    /// Delete every account, transaction, and import row from the database.
+    /// Requires `--yes` so it can't be triggered by accident.
+    Wipe {
+        /// Confirm destructive action.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -68,15 +75,60 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
     let db_path = cli.db.unwrap_or_else(default_db_path);
-    tracing::info!(path = %db_path.display(), "opening database");
-    let pool = nutstash::storage::open(&db_path)
-        .await
-        .context("open database")?;
 
     let cmd = cli.command.unwrap_or_else(|| Command::Serve {
         bind: std::env::var("NUTSTASH_BIND").unwrap_or_else(|_| "127.0.0.1:4545".to_string()),
     });
+
+    // `wipe` skips the pool: it must work even when migrations can't apply
+    // (e.g. the DB has rows that fail a new CHECK constraint). Blowing away
+    // the files is simpler and more reliable than issuing DELETEs.
+    if let Command::Wipe { yes } = &cmd {
+        return wipe(&db_path, *yes, &mut std::io::stdout());
+    }
+
+    tracing::info!(path = %db_path.display(), "opening database");
+    let pool = nutstash::storage::open(&db_path)
+        .await
+        .context("open database")?;
     run(cmd, &pool, &mut std::io::stdout()).await
+}
+
+/// Delete the SQLite database file and its WAL/shm sidecars. Next start
+/// recreates the schema via migrations.
+fn wipe(db_path: &Path, yes: bool, out: &mut dyn Write) -> anyhow::Result<()> {
+    if !yes {
+        anyhow::bail!("refusing to wipe database without --yes");
+    }
+    let mut removed = Vec::new();
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let p = with_suffix(db_path, suffix);
+        match std::fs::remove_file(&p) {
+            Ok(()) => removed.push(p),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {}", p.display())),
+        }
+    }
+    if removed.is_empty() {
+        writeln!(out, "wiped: nothing to remove at {}", db_path.display())?;
+    } else {
+        writeln!(
+            out,
+            "wiped: removed {} file(s) at {}",
+            removed.len(),
+            db_path.display()
+        )?;
+    }
+    Ok(())
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    if suffix.is_empty() {
+        return path.to_path_buf();
+    }
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
 }
 
 fn default_db_path() -> PathBuf {
@@ -123,6 +175,7 @@ async fn run(cmd: Command, pool: &SqlitePool, out: &mut dyn Write) -> anyhow::Re
                 summary.total, summary.inserted, summary.skipped_duplicates
             )?;
         }
+        Command::Wipe { .. } => unreachable!("Wipe is handled before opening the pool"),
     }
     Ok(())
 }
@@ -143,7 +196,7 @@ mod tests {
     async fn seed_account(pool: &SqlitePool, name: &str, institution: &str, currency: &str) -> i64 {
         sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES (?, ?, 'credit_card', ?)
+             VALUES (?, ?, 'CreditCard', ?)
              RETURNING id",
         )
         .bind(name)
@@ -190,6 +243,68 @@ mod tests {
             stdout2.contains("skipped_duplicates=4"),
             "stdout: {stdout2}"
         );
+    }
+
+    #[tokio::test]
+    async fn wipe_requires_yes_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("nutstash.db");
+        {
+            let pool = nutstash::storage::open(&db_path).await.unwrap();
+            seed_account(&pool, "A", "B", "CAD").await;
+            pool.close().await;
+        }
+        let mut out = Vec::<u8>::new();
+        let err = wipe(&db_path, false, &mut out).unwrap_err();
+        assert!(
+            format!("{err}").contains("--yes"),
+            "expected --yes hint, got {err:?}"
+        );
+        assert!(db_path.exists(), "db file must not have been removed");
+    }
+
+    #[tokio::test]
+    async fn wipe_removes_db_files_and_prints_summary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("nutstash.db");
+        {
+            let pool = nutstash::storage::open(&db_path).await.unwrap();
+            let acct = seed_account(&pool, "Rogers WE", "Rogers Bank", "CAD").await;
+            run(
+                rogers_cmd(acct, fixture_path("rogers_sample.csv")),
+                &pool,
+                &mut Vec::<u8>::new(),
+            )
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+        assert!(db_path.exists());
+
+        let mut out = Vec::<u8>::new();
+        wipe(&db_path, true, &mut out).unwrap();
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(stdout.contains("wiped"), "stdout: {stdout}");
+        assert!(!db_path.exists(), "db file must be gone");
+
+        // Re-opening creates a fresh DB that the app can use again.
+        let pool = nutstash::storage::open(&db_path).await.unwrap();
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM accounts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn wipe_on_missing_db_is_a_noop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("does-not-exist.db");
+        let mut out = Vec::<u8>::new();
+        wipe(&db_path, true, &mut out).unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("nothing to remove"));
     }
 
     #[tokio::test]
