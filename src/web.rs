@@ -35,6 +35,7 @@ pub struct AccountsFlash {
     pub total: Option<usize>,
     pub inserted: Option<usize>,
     pub skipped: Option<usize>,
+    pub error: Option<String>,
 }
 
 pub async fn accounts_page(
@@ -47,6 +48,9 @@ pub async fn accounts_page(
         "Accounts",
         html! {
             h1 { "Accounts" }
+            @if let Some(msg) = &flash.error {
+                p.flash.error { "Import failed: " (msg) }
+            }
             @if let Some(name) = &flash.created {
                 p.flash { "Created account " strong { (name) } "." }
             }
@@ -300,25 +304,35 @@ pub async fn import_into_account(
 
     let source = source.ok_or_else(|| anyhow::anyhow!("missing `source` field"))?;
     if files.is_empty() {
-        return Err(WebError(anyhow::anyhow!("no file uploaded")));
+        return Ok(import_error_redirect("no file uploaded"));
     }
 
     let acct = AccountId(account_id);
     let mut totals = crate::import::ImportSummary::default();
     for (label, bytes) in &files {
-        let s = match source.as_str() {
+        let result = match source.as_str() {
             "rogers" => {
-                crate::import::import_rogers_bytes(&state.pool, acct, bytes, label.as_deref())
-                    .await?
+                crate::import::import_rogers_bytes(&state.pool, acct, bytes, label.as_deref()).await
             }
             "cibc" => {
-                crate::import::import_cibc_bytes(&state.pool, acct, bytes, label.as_deref()).await?
+                crate::import::import_cibc_bytes(&state.pool, acct, bytes, label.as_deref()).await
             }
-            other => return Err(WebError(anyhow::anyhow!("unknown source kind {other:?}"))),
+            other => return Ok(import_error_redirect(&format!("unknown source {other:?}"))),
         };
-        totals.total += s.total;
-        totals.inserted += s.inserted;
-        totals.skipped_duplicates += s.skipped_duplicates;
+        match result {
+            Ok(s) => {
+                totals.total += s.total;
+                totals.inserted += s.inserted;
+                totals.skipped_duplicates += s.skipped_duplicates;
+            }
+            Err(e) => {
+                // Partial inserts from earlier files in this batch stay
+                // committed (each importer owns its own tx). Dedup on
+                // source_row_hash makes re-uploading the whole set safe.
+                let name = label.as_deref().unwrap_or("file");
+                return Ok(import_error_redirect(&format!("{name}: {e}")));
+            }
+        }
     }
 
     // Look up the account name for the flash message so the user sees which
@@ -338,6 +352,13 @@ pub async fn import_into_account(
         .append_pair("skipped", &totals.skipped_duplicates.to_string())
         .finish();
     Ok(Redirect::to(&format!("/accounts?{qs}")))
+}
+
+fn import_error_redirect(msg: &str) -> Redirect {
+    let qs = form_urlencoded::Serializer::new(String::new())
+        .append_pair("error", msg)
+        .finish();
+    Redirect::to(&format!("/accounts?{qs}"))
 }
 
 fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
@@ -518,6 +539,7 @@ h1 { margin: 0 0 1rem; font-size: 1.25rem; }
 .filters { margin-bottom: 1rem; }
 .count { color: color-mix(in srgb, CanvasText 60%, transparent); margin-top: .5rem; font-size: .85rem; }
 .flash { padding: .5rem .75rem; border-radius: .25rem; background: color-mix(in srgb, var(--pos) 15%, transparent); border: 1px solid var(--pos); margin: 0 0 1rem; }
+.flash.error { background: color-mix(in srgb, var(--neg) 15%, transparent); border-color: var(--neg); }
 .new-account { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid color-mix(in srgb, CanvasText 10%, transparent); }
 .new-account h2 { font-size: 1rem; margin: 0 0 .75rem; }
 .new-account form { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; }

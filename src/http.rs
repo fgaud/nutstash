@@ -571,7 +571,107 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let location = res.headers().get("location").unwrap().to_str().unwrap();
+        assert!(location.starts_with("/accounts?error="), "loc: {location}");
+        assert!(location.contains("unknown+source"), "loc: {location}");
+    }
+
+    #[tokio::test]
+    async fn import_upload_without_files_redirects_with_flash() {
+        // Browsers shouldn't let this through thanks to `required`, but the
+        // server must not crash if someone submits without a file part.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('A', 'B', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+
+        let boundary = "----nutstashboundary";
+        let body = multipart_body_many(boundary, "rogers", &[]);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/accounts/{acct}/import"))
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let location = res.headers().get("location").unwrap().to_str().unwrap();
+        assert!(location.starts_with("/accounts?error="), "loc: {location}");
+        assert!(location.contains("no+file"), "loc: {location}");
+    }
+
+    #[tokio::test]
+    async fn import_upload_parse_error_redirects_with_flash() {
+        // User picks Rogers in the dropdown but uploads a CIBC file (or any
+        // file whose header doesn't match). The handler must redirect to
+        // /accounts with an error flash, not return a 500.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('A', 'B', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let app = router(AppState {
+            pool: Arc::new(pool.clone()),
+        });
+
+        // Rogers parser expects headers including `Date`. A CIBC-style
+        // headerless file makes line 1 the "header" (no Date column) and
+        // line 2 a data row that fails to deserialize — matching the
+        // real-world "wrong kind selected" mistake.
+        let wrong = b"2026-03-15,TEST GROCER,100.00,,\n2026-03-16,TEST CAFE,50.00,,\n";
+        let boundary = "----nutstashboundary";
+        let body = multipart_body(boundary, "rogers", "cibc-by-mistake.csv", wrong);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/accounts/{acct}/import"))
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let location = res.headers().get("location").unwrap().to_str().unwrap();
+        assert!(location.starts_with("/accounts?error="), "loc: {location}");
+        assert!(
+            location.contains("cibc-by-mistake.csv"),
+            "error flash should name the offending file; loc: {location}"
+        );
+
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count.0, 0);
     }
 
     #[tokio::test]
