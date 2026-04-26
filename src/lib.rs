@@ -5,6 +5,7 @@ pub mod import;
 pub mod money;
 pub mod storage;
 pub mod transaction;
+pub mod web;
 
 pub use account::{Account, AccountId, AccountKind};
 pub use category::{Category, CategoryId, CategoryKind};
