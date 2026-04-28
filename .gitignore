@@ -6,6 +6,7 @@ Cargo.lock.bak
 .env
 .env.local
 .claude/settings.local.json
+.idea/
 
 # Runtime data
 /data/
