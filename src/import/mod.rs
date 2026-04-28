@@ -31,6 +31,16 @@ pub enum ImportError {
         expected: Currency,
         actual: Currency,
     },
+    #[error(
+        "statement does not reconcile for period {period_start}..{period_end}: \
+             expected new - previous = {expected_delta}, got {actual_sum}"
+    )]
+    StatementDoesNotReconcile {
+        period_start: String,
+        period_end: String,
+        expected_delta: String,
+        actual_sum: String,
+    },
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -131,7 +141,8 @@ async fn run_import(
     rows: &[PendingInsert],
 ) -> Result<ImportSummary, ImportError> {
     let mut tx = pool.begin().await.map_err(StorageError::from)?;
-    let summary = import_pending_into(&mut tx, account_id, source_kind, file_path, rows).await?;
+    let (summary, _import_id) =
+        import_pending_into(&mut tx, account_id, source_kind, file_path, rows).await?;
     tx.commit().await.map_err(StorageError::from)?;
     Ok(summary)
 }
@@ -139,13 +150,15 @@ async fn run_import(
 /// Core import loop, shared by all importers. Runs inside a caller-provided
 /// transaction so the account-currency check and every row insert share the
 /// same snapshot — any failure mid-loop rolls back the `imports` row too.
-async fn import_pending_into(
+/// Returns the summary plus the newly-inserted `imports.id`, so callers can
+/// attach per-source metadata (e.g. PDF statement balances) in the same tx.
+pub(crate) async fn import_pending_into(
     conn: &mut SqliteConnection,
     account_id: AccountId,
     source_kind: &str,
     file_path: Option<&str>,
     rows: &[PendingInsert],
-) -> Result<ImportSummary, ImportError> {
+) -> Result<(ImportSummary, i64), ImportError> {
     require_account_currency(conn, account_id, Currency::Cad).await?;
 
     let import_id: i64 = sqlx::query(
@@ -195,11 +208,14 @@ async fn import_pending_into(
         }
     }
 
-    Ok(ImportSummary {
-        total: rows.len(),
-        inserted,
-        skipped_duplicates: skipped,
-    })
+    Ok((
+        ImportSummary {
+            total: rows.len(),
+            inserted,
+            skipped_duplicates: skipped,
+        },
+        import_id,
+    ))
 }
 
 async fn require_account_currency(
@@ -411,7 +427,7 @@ mod tests {
         let mut tx = pool.begin().await.unwrap();
         let rows = rogers::parse_csv(FIXTURE.as_bytes()).unwrap();
         let pending: Vec<_> = rows.iter().map(|r| r.to_pending(acct)).collect();
-        let summary =
+        let (summary, _import_id) =
             import_pending_into(&mut tx, acct, "rogers_csv", Some("ephemeral.csv"), &pending)
                 .await
                 .unwrap();
@@ -511,7 +527,7 @@ mod tests {
         let mut tx = pool.begin().await.unwrap();
         let rows = cibc::parse_csv(CIBC_FIXTURE.as_bytes()).unwrap();
         let pending: Vec<_> = rows.iter().map(|r| r.to_pending(acct)).collect();
-        let summary =
+        let (summary, _import_id) =
             import_pending_into(&mut tx, acct, "cibc_csv", Some("ephemeral.csv"), &pending)
                 .await
                 .unwrap();
