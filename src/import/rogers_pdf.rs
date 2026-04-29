@@ -56,7 +56,8 @@ pub async fn import_rogers_pdf_bytes(
 ) -> Result<ImportSummary, ImportError> {
     let text = extract_text(bytes)?;
     let parsed = parse_statement(&text)?;
-    import_parsed_statement(pool, account_id, parsed, source_name).await
+    let file_sha256 = super::file_sha256_hex(bytes);
+    import_parsed_statement(pool, account_id, parsed, source_name, &file_sha256).await
 }
 
 /// Post-parse stage: apply the CSV-overlap filter, persist the kept rows,
@@ -68,6 +69,7 @@ async fn import_parsed_statement(
     account_id: AccountId,
     parsed: ParsedStatement,
     source_name: Option<&str>,
+    file_sha256: &str,
 ) -> Result<ImportSummary, ImportError> {
     let ParsedStatement {
         rows,
@@ -84,9 +86,15 @@ async fn import_parsed_statement(
         .partition(|r| !is_in_range(r.posted_date, skip_range));
 
     let pending: Vec<_> = kept.iter().map(|r| r.to_pending(account_id)).collect();
-    let (mut summary, import_id) =
-        super::import_pending_into(&mut tx, account_id, "rogers_pdf", source_name, &pending)
-            .await?;
+    let (mut summary, import_id) = super::import_pending_into(
+        &mut tx,
+        account_id,
+        "rogers_pdf",
+        source_name,
+        Some(file_sha256),
+        &pending,
+    )
+    .await?;
 
     // Record statement metadata on the imports row so account_balances can
     // anchor on the oldest statement's Previous Balance.
@@ -970,9 +978,10 @@ Feb 9 Feb 10 TEST CAFE VANCOUVER BC 14.21
         let parsed = parse_statement(SYNTH_TEXT).unwrap();
         assert_eq!(parsed.rows.len(), 5);
 
-        let summary = import_parsed_statement(&pool, acct, parsed, Some("synth.pdf"))
-            .await
-            .unwrap();
+        let summary =
+            import_parsed_statement(&pool, acct, parsed, Some("synth.pdf"), "synth-sha-1")
+                .await
+                .unwrap();
 
         // One March row was pre-filtered by the CSV-overlap range; four Feb
         // rows were actually inserted. Both counts must surface.
@@ -1086,7 +1095,7 @@ New Balance $42.00
         let acct = make_account(&pool).await;
 
         let parsed = parse_statement(SYNTH_TEXT).unwrap();
-        import_parsed_statement(&pool, acct, parsed, Some("synth.pdf"))
+        import_parsed_statement(&pool, acct, parsed, Some("synth.pdf"), "synth-sha-2")
             .await
             .unwrap();
 
@@ -1114,9 +1123,10 @@ New Balance $42.00
         let pool = open_in_memory().await.unwrap();
         let acct = make_account(&pool).await;
         let parsed = parse_statement(SYNTH_TEXT).unwrap();
-        let summary = import_parsed_statement(&pool, acct, parsed, Some("synth.pdf"))
-            .await
-            .unwrap();
+        let summary =
+            import_parsed_statement(&pool, acct, parsed, Some("synth.pdf"), "synth-sha-3")
+                .await
+                .unwrap();
         assert_eq!(summary.inserted, 5);
     }
 
@@ -1129,7 +1139,7 @@ New Balance $42.00
 
         let bad_text = SYNTH_TEXT.replace("New Balance $166.31", "New Balance $999.99");
         let parsed = parse_statement(&bad_text).unwrap();
-        let err = import_parsed_statement(&pool, acct, parsed, Some("synth.pdf"))
+        let err = import_parsed_statement(&pool, acct, parsed, Some("synth.pdf"), "synth-sha-4")
             .await
             .unwrap_err();
         match err {
@@ -1175,9 +1185,10 @@ New Balance $42.00
         assert!(parsed.previous_balance.is_none());
         assert!(parsed.new_balance.is_none());
 
-        let summary = import_parsed_statement(&pool, acct, parsed, Some("synth.pdf"))
-            .await
-            .unwrap();
+        let summary =
+            import_parsed_statement(&pool, acct, parsed, Some("synth.pdf"), "synth-sha-5")
+                .await
+                .unwrap();
         assert_eq!(summary.inserted, 5);
 
         let row: (Option<String>, Option<String>) = sqlx::query_as(
@@ -1201,12 +1212,36 @@ New Balance $42.00
         seed_csv_import_matching(&pool, acct, "2026-03-02", Decimal::new(-100000, 2)).await;
 
         let parsed = parse_statement(SYNTH_TEXT).unwrap();
-        let summary = import_parsed_statement(&pool, acct, parsed, Some("synth.pdf"))
-            .await
-            .unwrap();
+        let summary =
+            import_parsed_statement(&pool, acct, parsed, Some("synth.pdf"), "synth-sha-6")
+                .await
+                .unwrap();
         // 4 PDF rows inserted, 1 pre-filtered (already present via CSV).
         assert_eq!(summary.total, 5);
         assert_eq!(summary.inserted, 4);
         assert_eq!(summary.skipped_duplicates, 1);
+    }
+
+    #[tokio::test]
+    async fn reimport_same_pdf_bytes_returns_file_already_imported() {
+        // A PDF upload identical at the byte level to one we already have
+        // must be rejected up front — this is what caught the user's dual-
+        // import incident in production.
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_account(&pool).await;
+
+        let parsed = parse_statement(SYNTH_TEXT).unwrap();
+        import_parsed_statement(&pool, acct, parsed, Some("synth.pdf"), "same-sha")
+            .await
+            .unwrap();
+
+        let parsed_again = parse_statement(SYNTH_TEXT).unwrap();
+        let err = import_parsed_statement(&pool, acct, parsed_again, Some("synth.pdf"), "same-sha")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ImportError::FileAlreadyImported { .. }),
+            "got {err:?}"
+        );
     }
 }

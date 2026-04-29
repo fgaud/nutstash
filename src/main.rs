@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn import_rogers_prints_summary_and_is_idempotent() {
+    async fn import_rogers_prints_summary_then_rejects_reimport() {
         let pool = open_in_memory().await.unwrap();
         let acct = seed_account(&pool, "Rogers WE", "Rogers Bank", "CAD").await;
         let file = fixture_path("rogers_sample.csv");
@@ -255,13 +255,15 @@ mod tests {
         assert!(stdout.contains("inserted=4"), "stdout: {stdout}");
         assert!(stdout.contains("skipped_duplicates=0"), "stdout: {stdout}");
 
+        // Re-importing the exact same file is rejected with a clear error
+        // rather than silently running with a zero-row summary.
         let mut out2 = Vec::<u8>::new();
-        run(rogers_cmd(acct, file), &pool, &mut out2).await.unwrap();
-        let stdout2 = String::from_utf8(out2).unwrap();
-        assert!(stdout2.contains("inserted=0"), "stdout: {stdout2}");
+        let err = run(rogers_cmd(acct, file), &pool, &mut out2)
+            .await
+            .unwrap_err();
         assert!(
-            stdout2.contains("skipped_duplicates=4"),
-            "stdout: {stdout2}"
+            format!("{err:#}").contains("file already imported"),
+            "chain: {err:#}"
         );
     }
 
@@ -344,7 +346,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn import_cibc_prints_summary_and_is_idempotent() {
+    async fn import_cibc_prints_summary_then_rejects_reimport() {
         let pool = open_in_memory().await.unwrap();
         let acct = seed_account(&pool, "CIBC Dividend", "CIBC", "CAD").await;
         let file = fixture_path("cibc_sample.csv");
@@ -359,12 +361,12 @@ mod tests {
         assert!(stdout.contains("skipped_duplicates=0"), "stdout: {stdout}");
 
         let mut out2 = Vec::<u8>::new();
-        run(cibc_cmd(acct, file), &pool, &mut out2).await.unwrap();
-        let stdout2 = String::from_utf8(out2).unwrap();
-        assert!(stdout2.contains("inserted=0"), "stdout: {stdout2}");
+        let err = run(cibc_cmd(acct, file), &pool, &mut out2)
+            .await
+            .unwrap_err();
         assert!(
-            stdout2.contains("skipped_duplicates=4"),
-            "stdout: {stdout2}"
+            format!("{err:#}").contains("file already imported"),
+            "chain: {err:#}"
         );
     }
 }

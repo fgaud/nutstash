@@ -7,6 +7,7 @@ pub use rogers_pdf::{import_rogers_pdf, import_rogers_pdf_bytes};
 use std::path::Path;
 
 use rust_decimal::Decimal;
+use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqliteConnection;
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
@@ -14,6 +15,14 @@ use thiserror::Error;
 use crate::account::AccountId;
 use crate::money::Currency;
 use crate::storage::StorageError;
+
+/// SHA-256 hex digest of the raw file bytes. Used to reject re-uploads
+/// of a byte-identical file with a clear "already imported" message.
+pub(crate) fn file_sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
 
 #[derive(Debug, Error)]
 pub enum ImportError {
@@ -40,6 +49,14 @@ pub enum ImportError {
         period_end: String,
         expected_delta: String,
         actual_sum: String,
+    },
+    #[error("file already imported on {previous_imported_at}{}",
+        .prev_path.as_deref().map(|p| format!(" as {p}")).unwrap_or_default())]
+    FileAlreadyImported {
+        /// ISO-8601 timestamp of the prior successful import.
+        previous_imported_at: String,
+        /// Path or label recorded on the prior import row, if any.
+        prev_path: Option<String>,
     },
     #[error(transparent)]
     Storage(#[from] StorageError),
@@ -71,17 +88,8 @@ pub async fn import_rogers_csv(
     account_id: AccountId,
     path: &Path,
 ) -> Result<ImportSummary, ImportError> {
-    let file = std::fs::File::open(path)?;
-    let rows = rogers::parse_csv(std::io::BufReader::new(file))?;
-    let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
-    run_import(
-        pool,
-        account_id,
-        "rogers_csv",
-        Some(&path.display().to_string()),
-        &pending,
-    )
-    .await
+    let bytes = std::fs::read(path)?;
+    import_rogers_bytes(pool, account_id, &bytes, Some(&path.display().to_string())).await
 }
 
 /// Read a CIBC credit-card CSV at `path` and insert its rows into
@@ -91,17 +99,8 @@ pub async fn import_cibc_csv(
     account_id: AccountId,
     path: &Path,
 ) -> Result<ImportSummary, ImportError> {
-    let file = std::fs::File::open(path)?;
-    let rows = cibc::parse_csv(std::io::BufReader::new(file))?;
-    let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
-    run_import(
-        pool,
-        account_id,
-        "cibc_csv",
-        Some(&path.display().to_string()),
-        &pending,
-    )
-    .await
+    let bytes = std::fs::read(path)?;
+    import_cibc_bytes(pool, account_id, &bytes, Some(&path.display().to_string())).await
 }
 
 /// Parse a Rogers CSV from an in-memory byte slice (uploads, tests) and
@@ -115,7 +114,15 @@ pub async fn import_rogers_bytes(
 ) -> Result<ImportSummary, ImportError> {
     let rows = rogers::parse_csv(bytes)?;
     let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
-    run_import(pool, account_id, "rogers_csv", source_name, &pending).await
+    run_import(
+        pool,
+        account_id,
+        "rogers_csv",
+        source_name,
+        Some(&file_sha256_hex(bytes)),
+        &pending,
+    )
+    .await
 }
 
 /// Parse a CIBC CSV from an in-memory byte slice (uploads, tests) and
@@ -129,7 +136,15 @@ pub async fn import_cibc_bytes(
 ) -> Result<ImportSummary, ImportError> {
     let rows = cibc::parse_csv(bytes)?;
     let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
-    run_import(pool, account_id, "cibc_csv", source_name, &pending).await
+    run_import(
+        pool,
+        account_id,
+        "cibc_csv",
+        source_name,
+        Some(&file_sha256_hex(bytes)),
+        &pending,
+    )
+    .await
 }
 
 /// Open a transaction, dispatch to `import_pending_into`, commit on success.
@@ -138,11 +153,19 @@ async fn run_import(
     account_id: AccountId,
     source_kind: &str,
     file_path: Option<&str>,
+    file_sha256: Option<&str>,
     rows: &[PendingInsert],
 ) -> Result<ImportSummary, ImportError> {
     let mut tx = pool.begin().await.map_err(StorageError::from)?;
-    let (summary, _import_id) =
-        import_pending_into(&mut tx, account_id, source_kind, file_path, rows).await?;
+    let (summary, _import_id) = import_pending_into(
+        &mut tx,
+        account_id,
+        source_kind,
+        file_path,
+        file_sha256,
+        rows,
+    )
+    .await?;
     tx.commit().await.map_err(StorageError::from)?;
     Ok(summary)
 }
@@ -157,16 +180,22 @@ pub(crate) async fn import_pending_into(
     account_id: AccountId,
     source_kind: &str,
     file_path: Option<&str>,
+    file_sha256: Option<&str>,
     rows: &[PendingInsert],
 ) -> Result<(ImportSummary, i64), ImportError> {
     require_account_currency(conn, account_id, Currency::Cad).await?;
 
+    if let Some(hash) = file_sha256 {
+        reject_if_already_imported(conn, hash).await?;
+    }
+
     let import_id: i64 = sqlx::query(
-        "INSERT INTO imports (source_kind, file_path, row_count, status)
-         VALUES (?, ?, ?, 'completed') RETURNING id",
+        "INSERT INTO imports (source_kind, file_path, file_sha256, row_count, status)
+         VALUES (?, ?, ?, ?, 'completed') RETURNING id",
     )
     .bind(source_kind)
     .bind(file_path)
+    .bind(file_sha256)
     .bind(rows.len() as i64)
     .fetch_one(&mut *conn)
     .await
@@ -216,6 +245,37 @@ pub(crate) async fn import_pending_into(
         },
         import_id,
     ))
+}
+
+/// Return `FileAlreadyImported` if a completed import already has this
+/// `file_sha256`. The partial unique index on `file_sha256` (restricted to
+/// completed rows) guarantees at most one match. Runs inside the caller's
+/// tx so the check + insert are atomic.
+async fn reject_if_already_imported(
+    conn: &mut SqliteConnection,
+    file_sha256: &str,
+) -> Result<(), ImportError> {
+    let row = sqlx::query(
+        "SELECT imported_at, file_path
+         FROM imports
+         WHERE file_sha256 = ?
+           AND status      = 'completed'
+         LIMIT 1",
+    )
+    .bind(file_sha256)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(StorageError::from)?;
+
+    if let Some(row) = row {
+        let imported_at: String = row.get("imported_at");
+        let prev_path: Option<String> = row.get("file_path");
+        return Err(ImportError::FileAlreadyImported {
+            previous_imported_at: imported_at,
+            prev_path,
+        });
+    }
+    Ok(())
 }
 
 async fn require_account_currency(
@@ -315,13 +375,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reimport_is_idempotent() {
+    async fn reimport_same_bytes_returns_file_already_imported() {
+        // Byte-identical re-upload is rejected before any row dedup runs, so
+        // the user gets a loud "already imported" rather than a silent
+        // zero-row summary.
         let pool = open_in_memory().await.unwrap();
         let acct = make_rogers_account(&pool, "CAD").await;
         let csv = write_temp_csv(FIXTURE);
 
         import_rogers_csv(&pool, acct, csv.path()).await.unwrap();
-        let second = import_rogers_csv(&pool, acct, csv.path()).await.unwrap();
+        let err = import_rogers_csv(&pool, acct, csv.path())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ImportError::FileAlreadyImported { .. }),
+            "got {err:?}"
+        );
+
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count.0, 4, "second import must not add or remove rows");
+    }
+
+    #[tokio::test]
+    async fn reimport_different_bytes_still_dedups_by_row_hash() {
+        // Re-exporting the same statement can produce a different byte stream
+        // (CRLF vs LF line endings are the classic case) while carrying the
+        // same rows. The file-hash guard doesn't apply, but the per-row hash
+        // should skip every row.
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_rogers_account(&pool, "CAD").await;
+        let csv = write_temp_csv(FIXTURE);
+        let csv_crlf = write_temp_csv(&FIXTURE.replace('\n', "\r\n"));
+
+        import_rogers_csv(&pool, acct, csv.path()).await.unwrap();
+        let second = import_rogers_csv(&pool, acct, csv_crlf.path())
+            .await
+            .unwrap();
         assert_eq!(
             second,
             ImportSummary {
@@ -427,10 +519,16 @@ mod tests {
         let mut tx = pool.begin().await.unwrap();
         let rows = rogers::parse_csv(FIXTURE.as_bytes()).unwrap();
         let pending: Vec<_> = rows.iter().map(|r| r.to_pending(acct)).collect();
-        let (summary, _import_id) =
-            import_pending_into(&mut tx, acct, "rogers_csv", Some("ephemeral.csv"), &pending)
-                .await
-                .unwrap();
+        let (summary, _import_id) = import_pending_into(
+            &mut tx,
+            acct,
+            "rogers_csv",
+            Some("ephemeral.csv"),
+            None,
+            &pending,
+        )
+        .await
+        .unwrap();
         assert_eq!(summary.inserted, 4);
         tx.rollback().await.unwrap();
 
@@ -476,20 +574,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cibc_reimport_is_idempotent() {
+    async fn cibc_reimport_same_bytes_returns_file_already_imported() {
         let pool = open_in_memory().await.unwrap();
         let acct = make_cibc_account(&pool, "CAD").await;
         let csv = write_temp_csv(CIBC_FIXTURE);
 
         import_cibc_csv(&pool, acct, csv.path()).await.unwrap();
-        let second = import_cibc_csv(&pool, acct, csv.path()).await.unwrap();
-        assert_eq!(
-            second,
-            ImportSummary {
-                total: 4,
-                inserted: 0,
-                skipped_duplicates: 4,
-            }
+        let err = import_cibc_csv(&pool, acct, csv.path()).await.unwrap_err();
+        assert!(
+            matches!(err, ImportError::FileAlreadyImported { .. }),
+            "got {err:?}"
         );
 
         let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions")
@@ -527,10 +621,16 @@ mod tests {
         let mut tx = pool.begin().await.unwrap();
         let rows = cibc::parse_csv(CIBC_FIXTURE.as_bytes()).unwrap();
         let pending: Vec<_> = rows.iter().map(|r| r.to_pending(acct)).collect();
-        let (summary, _import_id) =
-            import_pending_into(&mut tx, acct, "cibc_csv", Some("ephemeral.csv"), &pending)
-                .await
-                .unwrap();
+        let (summary, _import_id) = import_pending_into(
+            &mut tx,
+            acct,
+            "cibc_csv",
+            Some("ephemeral.csv"),
+            None,
+            &pending,
+        )
+        .await
+        .unwrap();
         assert_eq!(summary.inserted, 4);
         tx.rollback().await.unwrap();
 
