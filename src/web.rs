@@ -813,8 +813,8 @@ fn granularity_label(g: Granularity) -> &'static str {
 /// mapping will do. 12 hand-picked hues, indexed modulo.
 fn palette_color(account_id: i64) -> &'static str {
     const PALETTE: &[&str] = &[
-        "#4269d0", "#efb118", "#ff725c", "#6cc5b0", "#3ca951", "#ff8ab7", "#a463f2", "#97bbf5",
-        "#9c6b4e", "#9498a0",
+        "#4269d0", "#6cc5b0", "#3ca951", "#a463f2", "#97bbf5", "#efb118", "#ff8ab7", "#9c6b4e",
+        "#9498a0", "#ff725c",
     ];
     PALETTE[(account_id.unsigned_abs() as usize) % PALETTE.len()]
 }
