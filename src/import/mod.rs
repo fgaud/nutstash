@@ -205,6 +205,14 @@ pub async fn import_cibc_csv(
 /// Parse a Rogers CSV from an in-memory byte slice (uploads, tests) and
 /// import it. `source_name` is recorded in `imports.file_path` as a label —
 /// typically the uploaded filename.
+///
+/// After inserting the CSV rows, any prior `rogers_pdf` row for this
+/// account with the same `(posted_date, amount)` is deleted, so the richer
+/// CSV row (reference ID, merchant city) replaces the PDF one instead of
+/// duplicating it. Matching on `(posted_date, amount)` — not on a date
+/// range — avoids wiping PDF rows on days the CSV simply doesn't cover.
+/// CSV wins because the PDF importer already defers to CSV in the other
+/// direction.
 pub async fn import_rogers_bytes(
     pool: &SqlitePool,
     account_id: AccountId,
@@ -213,15 +221,57 @@ pub async fn import_rogers_bytes(
 ) -> Result<ImportSummary, ImportError> {
     let rows = rogers::parse_csv(bytes)?;
     let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
-    run_import(
-        pool,
+    let file_sha256 = file_sha256_hex(bytes);
+
+    // One tx wraps the insert + the PDF-overlap delete so a failure in
+    // either half rolls both back. The delete runs AFTER the insert
+    // because `import_pending_into` owns the file-hash check and the
+    // account-currency check, which must gate the whole operation; if we
+    // deleted first and then tripped those, rollback would restore the
+    // PDF rows but only after an unnecessary write.
+    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    let (summary, _import_id) = import_pending_into(
+        &mut tx,
         account_id,
         "rogers_csv",
         source_name,
-        Some(&file_sha256_hex(bytes)),
+        Some(&file_sha256),
         &pending,
     )
-    .await
+    .await?;
+    delete_matching_pdf_rows(&mut tx, account_id, &pending).await?;
+    tx.commit().await.map_err(StorageError::from)?;
+    Ok(summary)
+}
+
+/// Delete any prior `rogers_pdf` row for this account whose
+/// `(posted_date, amount)` matches one of the just-inserted CSV rows. The
+/// CSV rows themselves survive because their `import_id` points at a
+/// `rogers_csv` imports row, not a `rogers_pdf` one. No-op when `rows` is
+/// empty or no PDF row happens to match.
+async fn delete_matching_pdf_rows(
+    conn: &mut SqliteConnection,
+    account_id: AccountId,
+    rows: &[PendingInsert],
+) -> Result<(), ImportError> {
+    for r in rows {
+        sqlx::query(
+            "DELETE FROM transactions
+             WHERE account_id = ?1
+               AND substr(posted_at, 1, 10) = ?2
+               AND amount = ?3
+               AND import_id IN (
+                   SELECT id FROM imports WHERE source_kind = 'rogers_pdf'
+               )",
+        )
+        .bind(account_id.0)
+        .bind(&r.posted_at_rfc3339[..10])
+        .bind(r.amount.to_string())
+        .execute(&mut *conn)
+        .await
+        .map_err(StorageError::from)?;
+    }
+    Ok(())
 }
 
 /// Parse a CIBC CSV from an in-memory byte slice (uploads, tests) and
@@ -539,6 +589,107 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count.0, 4, "second import must not add or remove rows");
+    }
+
+    /// Seed one row tied to a `rogers_pdf` imports row owned by `acct`, so
+    /// the CSV-after-PDF tests can check which rows survive. `posted` is a
+    /// `YYYY-MM-DD` string and `amount` is the decimal string stored in
+    /// `transactions.amount` — match it against the CSV fixture to control
+    /// whether the CSV import is expected to replace this row.
+    async fn seed_pdf_row(pool: &SqlitePool, acct: AccountId, posted: &str, amount: &str) {
+        let import_id: i64 = sqlx::query(
+            "INSERT INTO imports (account_id, source_kind, file_path, row_count, status)
+             VALUES (?, 'rogers_pdf', 'synth.pdf', 1, 'completed') RETURNING id",
+        )
+        .bind(acct.0)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .get(0);
+        sqlx::query(
+            "INSERT INTO transactions
+               (account_id, posted_at, amount, currency,
+                description_raw, memo, import_id, source_row_hash)
+             VALUES (?, ?, ?, 'CAD', 'SEED-PDF', '', ?, ?)",
+        )
+        .bind(acct.0)
+        .bind(format!("{posted}T00:00:00Z"))
+        .bind(amount)
+        .bind(import_id)
+        // source_row_hash must be unique per account; derive it from the seed.
+        .bind(format!("pdf-seed-{posted}-{amount}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn csv_replaces_matching_prior_pdf_rows_but_keeps_the_rest() {
+        // Regression: before this fix, PDF rows survived a subsequent CSV
+        // import even when both referred to the same transaction — PDF and
+        // CSV use disjoint `source_row_hash` layouts, so the per-row dedup
+        // couldn't match them. CSV now deletes any prior rogers_pdf row
+        // with the same (posted_date, amount). PDF rows that don't match
+        // any CSV row — including PDF-only days inside the CSV's span —
+        // must survive, because the CSV doesn't always cover every day in
+        // its span.
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_rogers_account(&pool, "CAD").await;
+
+        // Fixture has CSV rows on 2026-03-06 (-5.00) and 2026-03-01 (-500.00).
+        // Seed four PDF rows:
+        //  (a) 2026-03-06 / -5.00 — matches a CSV row → deleted
+        //  (b) 2026-03-01 / -500.00 — matches a CSV row → deleted
+        //  (c) 2026-03-08 / 99.99 — inside CSV span, PDF-only day → kept
+        //  (d) 2026-02-10 / 1.23 — before CSV span → kept
+        seed_pdf_row(&pool, acct, "2026-03-06", "-5.00").await;
+        seed_pdf_row(&pool, acct, "2026-03-01", "-500.00").await;
+        seed_pdf_row(&pool, acct, "2026-03-08", "99.99").await;
+        seed_pdf_row(&pool, acct, "2026-02-10", "1.23").await;
+
+        let csv = write_temp_csv(FIXTURE);
+        import_rogers_csv(&pool, acct, csv.path()).await.unwrap();
+
+        let surviving: Vec<(String, String)> = sqlx::query_as(
+            "SELECT substr(posted_at,1,10), CAST(amount AS TEXT)
+             FROM transactions
+             ORDER BY posted_at, amount",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        // Expected: the two PDF rows on PDF-only / outside-range days
+        // survive; the four CSV rows are present; the two matching PDF
+        // rows are gone.
+        let expected = vec![
+            ("2026-02-10".to_string(), "1.23".to_string()), // PDF kept (before CSV)
+            ("2026-03-01".to_string(), "-500".to_string()), // CSV
+            ("2026-03-06".to_string(), "-5".to_string()),   // CSV (replaced PDF)
+            ("2026-03-08".to_string(), "99.99".to_string()), // PDF kept (PDF-only day)
+            ("2026-03-11".to_string(), "100".to_string()),  // CSV
+            ("2026-03-16".to_string(), "12.34".to_string()), // CSV
+        ];
+        assert_eq!(surviving, expected);
+    }
+
+    #[tokio::test]
+    async fn empty_csv_after_pdf_leaves_pdf_rows_alone() {
+        // An empty CSV (header-only) mustn't wipe anything. With no rows
+        // in the import, there are no `(posted_date, amount)` keys to
+        // match PDF rows against, so the delete loop is a no-op.
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_rogers_account(&pool, "CAD").await;
+        seed_pdf_row(&pool, acct, "2026-03-01", "-500.00").await;
+        seed_pdf_row(&pool, acct, "2026-03-06", "-5.00").await;
+
+        let csv = write_temp_csv(FIXTURE.lines().next().unwrap());
+        import_rogers_csv(&pool, acct, csv.path()).await.unwrap();
+
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2, "PDF rows must survive an empty CSV import");
     }
 
     #[tokio::test]
