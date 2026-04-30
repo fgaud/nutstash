@@ -5,6 +5,7 @@ pub mod rogers_pdf;
 pub use rogers_pdf::{import_rogers_pdf, import_rogers_pdf_bytes};
 
 use std::path::Path;
+use std::str::FromStr;
 
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
@@ -58,8 +59,106 @@ pub enum ImportError {
         /// Path or label recorded on the prior import row, if any.
         prev_path: Option<String>,
     },
+    #[error("could not auto-detect file type; pick a source from the dropdown")]
+    DetectionFailed,
     #[error(transparent)]
     Storage(#[from] StorageError),
+}
+
+/// Identifier for a supported import source. Matches the `source` form
+/// field on the web upload form and the subcommand name in the CLI, so the
+/// same string flows from UI → handler → importer dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportKind {
+    RogersCsv,
+    CibcCsv,
+    RogersPdf,
+}
+
+impl ImportKind {
+    /// Form/CLI value used to select this importer explicitly.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImportKind::RogersCsv => "rogers",
+            ImportKind::CibcCsv => "cibc",
+            ImportKind::RogersPdf => "rogers_pdf",
+        }
+    }
+}
+
+impl FromStr for ImportKind {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "rogers" => Ok(ImportKind::RogersCsv),
+            "cibc" => Ok(ImportKind::CibcCsv),
+            "rogers_pdf" => Ok(ImportKind::RogersPdf),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Sniff `bytes` and return the importer that should handle them, or `None`
+/// if the content doesn't match any known shape. Detection rules, in order:
+///
+/// 1. `%PDF-` magic in the first 2 KB → `RogersPdf` (covers Rogers's small
+///    Java-serialization header that precedes the real PDF).
+/// 2. First non-empty line starts with `Date,Posted Date` → Rogers CSV.
+/// 3. First non-empty line starts with `YYYY-MM-DD,` → CIBC CSV (headerless,
+///    first column is always an ISO date).
+pub fn detect_source(bytes: &[u8]) -> Option<ImportKind> {
+    let head = &bytes[..bytes.len().min(2048)];
+    if head.windows(5).any(|w| w == b"%PDF-") {
+        return Some(ImportKind::RogersPdf);
+    }
+
+    let text = String::from_utf8_lossy(head);
+    let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+
+    if first_line.starts_with("Date,Posted Date") {
+        return Some(ImportKind::RogersCsv);
+    }
+    if looks_like_iso_date_prefixed_csv(first_line) {
+        return Some(ImportKind::CibcCsv);
+    }
+    None
+}
+
+/// True when `line` starts with `YYYY-MM-DD,` — the shape of every CIBC row.
+/// CIBC's export never quotes the date field, so this checks the raw prefix.
+fn looks_like_iso_date_prefixed_csv(line: &str) -> bool {
+    let (first, rest) = match line.split_once(',') {
+        Some(pair) => pair,
+        None => return false,
+    };
+    if rest.is_empty() {
+        // Must have at least one more field after the date.
+        return false;
+    }
+    first.len() == 10
+        && first.as_bytes().get(4) == Some(&b'-')
+        && first.as_bytes().get(7) == Some(&b'-')
+        && first[..4].bytes().all(|b| b.is_ascii_digit())
+        && first[5..7].bytes().all(|b| b.is_ascii_digit())
+        && first[8..10].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Dispatch to the right importer based on `kind`. Used by both the CLI
+/// `import auto` and the web upload form's Auto-detect option.
+pub async fn import_bytes_as(
+    pool: &SqlitePool,
+    account_id: AccountId,
+    kind: ImportKind,
+    bytes: &[u8],
+    source_name: Option<&str>,
+) -> Result<ImportSummary, ImportError> {
+    match kind {
+        ImportKind::RogersCsv => import_rogers_bytes(pool, account_id, bytes, source_name).await,
+        ImportKind::CibcCsv => import_cibc_bytes(pool, account_id, bytes, source_name).await,
+        ImportKind::RogersPdf => {
+            import_rogers_pdf_bytes(pool, account_id, bytes, source_name).await
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -315,6 +414,45 @@ mod tests {
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/rogers_sample.csv");
     const CIBC_FIXTURE: &str = include_str!("../../tests/fixtures/cibc_sample.csv");
+
+    #[test]
+    fn detect_source_picks_rogers_pdf_on_pdf_magic() {
+        assert_eq!(detect_source(b"%PDF-1.7\n..."), Some(ImportKind::RogersPdf));
+    }
+
+    #[test]
+    fn detect_source_picks_rogers_pdf_when_magic_is_offset() {
+        // Rogers prepends a small Java-serialization header before %PDF-.
+        let mut bytes = b"\xac\xed\x00\x05t\x00\x0fRogers.Statement".to_vec();
+        bytes.extend_from_slice(b"%PDF-1.7\nrest");
+        assert_eq!(detect_source(&bytes), Some(ImportKind::RogersPdf));
+    }
+
+    #[test]
+    fn detect_source_picks_rogers_csv_from_header() {
+        assert_eq!(
+            detect_source(FIXTURE.as_bytes()),
+            Some(ImportKind::RogersCsv)
+        );
+    }
+
+    #[test]
+    fn detect_source_picks_cibc_csv_from_headerless_iso_date_row() {
+        assert_eq!(
+            detect_source(CIBC_FIXTURE.as_bytes()),
+            Some(ImportKind::CibcCsv)
+        );
+    }
+
+    #[test]
+    fn detect_source_returns_none_on_unknown_shape() {
+        assert_eq!(detect_source(b"some,unknown,shape\nfoo,bar,baz\n"), None);
+    }
+
+    #[test]
+    fn detect_source_returns_none_on_empty_input() {
+        assert_eq!(detect_source(b""), None);
+    }
 
     async fn make_rogers_account(pool: &SqlitePool, currency: &str) -> AccountId {
         make_account(pool, "Rogers WE", "Rogers Bank", currency).await

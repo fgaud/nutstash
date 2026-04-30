@@ -313,19 +313,27 @@ pub async fn import_into_account(
     let acct = AccountId(account_id);
     let mut totals = crate::import::ImportSummary::default();
     for (label, bytes) in &files {
-        let result = match source.as_str() {
-            "rogers" => {
-                crate::import::import_rogers_bytes(&state.pool, acct, bytes, label.as_deref()).await
-            }
-            "cibc" => {
-                crate::import::import_cibc_bytes(&state.pool, acct, bytes, label.as_deref()).await
-            }
-            "rogers_pdf" => {
-                crate::import::import_rogers_pdf_bytes(&state.pool, acct, bytes, label.as_deref())
-                    .await
-            }
-            other => return Ok(import_error_redirect(&format!("unknown source {other:?}"))),
+        // "auto" picks the importer per-file by content-sniffing, so a
+        // mixed batch (e.g. one PDF + one CSV) imports without the user
+        // having to split it up. An explicit `source` still overrides.
+        let kind = match source.as_str() {
+            "auto" => match crate::import::detect_source(bytes) {
+                Some(k) => k,
+                None => {
+                    let name = label.as_deref().unwrap_or("file");
+                    return Ok(import_error_redirect(&format!(
+                        "{name}: {}",
+                        crate::import::ImportError::DetectionFailed
+                    )));
+                }
+            },
+            other => match other.parse::<crate::import::ImportKind>() {
+                Ok(k) => k,
+                Err(_) => return Ok(import_error_redirect(&format!("unknown source {other:?}"))),
+            },
         };
+        let result =
+            crate::import::import_bytes_as(&state.pool, acct, kind, bytes, label.as_deref()).await;
         match result {
             Ok(s) => {
                 totals.total += s.total;
@@ -415,6 +423,7 @@ fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
             td.import-cell {
                 form method="post" action=(import_action) enctype="multipart/form-data" {
                     select name="source" required {
+                        option value="auto" selected { "Auto-detect" }
                         option value="rogers" { "Rogers CSV" }
                         option value="cibc" { "CIBC CSV" }
                         option value="rogers_pdf" { "Rogers PDF statement" }

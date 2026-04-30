@@ -682,6 +682,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn import_upload_auto_detects_rogers_csv() {
+        // source=auto (the default) must sniff the CSV header and route to
+        // the Rogers importer; the inserted row count is the proof.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let app = router(AppState {
+            pool: Arc::new(pool.clone()),
+        });
+
+        let csv = include_bytes!("../tests/fixtures/rogers_sample.csv");
+        let boundary = "----nutstashboundary";
+        let body = multipart_body(boundary, "auto", "statement.csv", csv);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/accounts/{acct}/import"))
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let location = res.headers().get("location").unwrap().to_str().unwrap();
+        assert!(location.contains("inserted=4"), "location: {location}");
+
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count.0, 4);
+    }
+
+    #[tokio::test]
+    async fn import_upload_auto_detect_failure_flashes_error() {
+        // An unrecognizable file under source=auto must surface a clear
+        // "could not auto-detect" flash, not a 500 or a partial import.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+
+        let boundary = "----nutstashboundary";
+        let body = multipart_body(
+            boundary,
+            "auto",
+            "weird.txt",
+            b"not,a,known,shape\n1,2,3,4\n",
+        );
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/accounts/{acct}/import"))
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let location = res.headers().get("location").unwrap().to_str().unwrap();
+        assert!(location.starts_with("/accounts?error="), "loc: {location}");
+        assert!(location.contains("auto-detect"), "loc: {location}");
+    }
+
+    #[tokio::test]
     async fn import_upload_rejects_unknown_source() {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
