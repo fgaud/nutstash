@@ -250,21 +250,13 @@ pub async fn update_account(
     Ok(result.rows_affected() == 1)
 }
 
-/// Delete an account and all its transactions. `imports` rows are kept
-/// (their `transactions.import_id` foreign key is `ON DELETE SET NULL`), but
-/// we nuke them too so an account's import history isn't orphaned. Runs in
-/// a single transaction so a partial failure doesn't leave dangling state.
+/// Delete an account and all its transactions. `imports.account_id` is
+/// `ON DELETE CASCADE`, so the account's import history is cleaned up
+/// automatically when the `accounts` row goes. Transactions are cleared
+/// explicitly first because their FK is `ON DELETE RESTRICT`. Runs in a
+/// single transaction so a partial failure doesn't leave dangling state.
 pub async fn delete_account(pool: &SqlitePool, id: AccountId) -> Result<bool, StorageError> {
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "DELETE FROM imports WHERE id IN (
-            SELECT DISTINCT import_id FROM transactions
-            WHERE account_id = ? AND import_id IS NOT NULL
-        )",
-    )
-    .bind(id.0)
-    .execute(&mut *tx)
-    .await?;
     sqlx::query("DELETE FROM transactions WHERE account_id = ?")
         .bind(id.0)
         .execute(&mut *tx)

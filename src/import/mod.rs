@@ -285,13 +285,14 @@ pub(crate) async fn import_pending_into(
     require_account_currency(conn, account_id, Currency::Cad).await?;
 
     if let Some(hash) = file_sha256 {
-        reject_if_already_imported(conn, hash).await?;
+        reject_if_already_imported(conn, account_id, hash).await?;
     }
 
     let import_id: i64 = sqlx::query(
-        "INSERT INTO imports (source_kind, file_path, file_sha256, row_count, status)
-         VALUES (?, ?, ?, ?, 'completed') RETURNING id",
+        "INSERT INTO imports (account_id, source_kind, file_path, file_sha256, row_count, status)
+         VALUES (?, ?, ?, ?, ?, 'completed') RETURNING id",
     )
+    .bind(account_id.0)
     .bind(source_kind)
     .bind(file_path)
     .bind(file_sha256)
@@ -346,21 +347,24 @@ pub(crate) async fn import_pending_into(
     ))
 }
 
-/// Return `FileAlreadyImported` if a completed import already has this
-/// `file_sha256`. The partial unique index on `file_sha256` (restricted to
-/// completed rows) guarantees at most one match. Runs inside the caller's
-/// tx so the check + insert are atomic.
+/// Return `FileAlreadyImported` if this account already has a completed
+/// import with this `file_sha256`. The partial unique index on
+/// `(account_id, file_sha256)` guarantees at most one match. Runs inside
+/// the caller's tx so the check + insert are atomic.
 async fn reject_if_already_imported(
     conn: &mut SqliteConnection,
+    account_id: AccountId,
     file_sha256: &str,
 ) -> Result<(), ImportError> {
     let row = sqlx::query(
         "SELECT imported_at, file_path
          FROM imports
-         WHERE file_sha256 = ?
+         WHERE account_id = ?
+           AND file_sha256 = ?
            AND status      = 'completed'
          LIMIT 1",
     )
+    .bind(account_id.0)
     .bind(file_sha256)
     .fetch_optional(&mut *conn)
     .await
@@ -535,6 +539,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count.0, 4, "second import must not add or remove rows");
+    }
+
+    #[tokio::test]
+    async fn same_bytes_into_different_accounts_both_succeed() {
+        // The file-hash guard is per-account: uploading the same CSV to
+        // two different accounts is a legitimate workflow (e.g. a joint
+        // card split by cardholder) and should not be rejected.
+        let pool = open_in_memory().await.unwrap();
+        let a = make_account(&pool, "Rogers A", "Rogers Bank", "CAD").await;
+        let b = make_account(&pool, "Rogers B", "Rogers Bank", "CAD").await;
+        let csv = write_temp_csv(FIXTURE);
+
+        import_rogers_csv(&pool, a, csv.path()).await.unwrap();
+        let second = import_rogers_csv(&pool, b, csv.path()).await.unwrap();
+        assert_eq!(second.inserted, 4);
+
+        let imports: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM imports")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(imports.0, 2, "each account gets its own imports row");
+
+        for acct in [a, b] {
+            let n: (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM transactions WHERE account_id = ?")
+                    .bind(acct.0)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(n.0, 4, "account {} should have 4 transactions", acct.0);
+        }
     }
 
     #[tokio::test]
