@@ -1,7 +1,8 @@
 use rust_decimal::Decimal;
 use sqlx::{Row, SqlitePool};
 use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
+use time::macros::format_description;
+use time::{Date, Duration, OffsetDateTime};
 
 use crate::storage::StorageError;
 use crate::{Account, AccountId, AccountKind, Currency};
@@ -143,6 +144,300 @@ pub async fn account_balances(
     }
 
     Ok(out)
+}
+
+/// Granularity of a time-series bucketing. Used by `spending_by_bucket_cad`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Granularity {
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+impl Granularity {
+    /// Parse from a URL query value. Accepted values: `day`, `week`, `month`,
+    /// `year` (case-insensitive). Returns `None` for anything else.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "day" => Some(Self::Day),
+            "week" => Some(Self::Week),
+            "month" => Some(Self::Month),
+            "year" => Some(Self::Year),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+            Self::Year => "year",
+        }
+    }
+
+    /// Sortable string key for the bucket `date` falls into.
+    ///
+    /// - Day: `YYYY-MM-DD`
+    /// - Week: `YYYY-MM-DD` of that ISO week's Monday
+    /// - Month: `YYYY-MM`
+    /// - Year: `YYYY`
+    fn bucket_of(self, d: Date) -> String {
+        match self {
+            Self::Day => d.to_string(),
+            Self::Week => {
+                let shift = d.weekday().number_days_from_monday() as i64;
+                (d - Duration::days(shift)).to_string()
+            }
+            Self::Month => format!("{:04}-{:02}", d.year(), u8::from(d.month())),
+            Self::Year => format!("{:04}", d.year()),
+        }
+    }
+
+    /// Earliest date included in the default window ending at `today`:
+    /// 30 days / 12 weeks / 12 months / 5 years.
+    pub fn window_start(self, today: Date) -> Date {
+        match self {
+            Self::Day => today - Duration::days(29),
+            Self::Week => {
+                let monday_shift = today.weekday().number_days_from_monday() as i64;
+                today - Duration::days(monday_shift) - Duration::weeks(11)
+            }
+            Self::Month => {
+                let mut y = today.year();
+                let mut m = i32::from(u8::from(today.month())) - 11;
+                while m <= 0 {
+                    m += 12;
+                    y -= 1;
+                }
+                Date::from_calendar_date(y, time::Month::try_from(m as u8).unwrap(), 1).unwrap()
+            }
+            Self::Year => {
+                Date::from_calendar_date(today.year() - 4, time::Month::January, 1).unwrap()
+            }
+        }
+    }
+
+    /// All bucket labels in `[start, end]`, sorted. `end` inclusive — its
+    /// bucket always appears last even if no transactions fall in it.
+    fn enumerate(self, start: Date, end: Date) -> Vec<String> {
+        let mut out = Vec::new();
+        let (mut cursor, end_key) = (start, self.bucket_of(end));
+        loop {
+            let key = self.bucket_of(cursor);
+            if out.last().map(String::as_str) != Some(key.as_str()) {
+                out.push(key.clone());
+            }
+            if key == end_key {
+                break;
+            }
+            cursor = match self {
+                Self::Day => cursor + Duration::days(1),
+                Self::Week => cursor + Duration::days(7),
+                Self::Month => {
+                    let (mut y, mut m) = (cursor.year(), u8::from(cursor.month()));
+                    m += 1;
+                    if m > 12 {
+                        m = 1;
+                        y += 1;
+                    }
+                    Date::from_calendar_date(y, time::Month::try_from(m).unwrap(), 1).unwrap()
+                }
+                Self::Year => {
+                    Date::from_calendar_date(cursor.year() + 1, time::Month::January, 1).unwrap()
+                }
+            };
+        }
+        out
+    }
+}
+
+/// Per-account time-series of CAD-converted spending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSeries {
+    pub account_id: i64,
+    pub account_name: String,
+    /// One value per bucket in `BucketedSpending::buckets`, same order.
+    /// Zero means "no spending in that bucket" (not "missing data").
+    pub data: Vec<Decimal>,
+}
+
+/// Result of `spending_by_bucket_cad`. `buckets[i]` labels column `i`;
+/// `series[j].data[i]` is account `j`'s spending in bucket `i`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BucketedSpending {
+    pub buckets: Vec<String>,
+    pub series: Vec<AccountSeries>,
+}
+
+/// Sum per-account spending in CAD, bucketed by `granularity`, in the window
+/// `[window_start, today]` (inclusive, UTC dates).
+///
+/// Only *outflows* count: `amount > 0` on a CreditCard (charge), `amount < 0`
+/// on Cash/Brokerage (withdrawal). Refunds / inflows are excluded — the
+/// chart answers "how much did I spend", not net cashflow.
+///
+/// Non-CAD transactions are converted using the cached FX rate for the
+/// posted-date (forward-filled to the most recent prior cached date —
+/// matches `fx::lookup_rate`). Callers must populate `fx_rates` up through
+/// `today` first; rows whose currency has no applicable rate are skipped
+/// with a `tracing::warn` rather than failing the whole query.
+///
+/// Accounts with zero spending across all buckets are omitted from
+/// `series`; the chart UI has nothing to stack from them anyway.
+pub async fn spending_by_bucket_cad(
+    pool: &SqlitePool,
+    granularity: Granularity,
+    window_start: Date,
+    today: Date,
+) -> Result<BucketedSpending, StorageError> {
+    use std::collections::{BTreeMap, HashMap};
+
+    // Pull all foreign-currency rates once. Personal ledgers have ~5 years ×
+    // ~250 business days × 2 currencies ≈ 2500 rows — trivial. Keep them
+    // sorted per-currency so lookup is a single `partition_point`.
+    let fx_rows = sqlx::query(
+        "SELECT currency, date, rate_to_cad
+         FROM fx_rates
+         WHERE date <= ?
+         ORDER BY currency, date",
+    )
+    .bind(today.to_string())
+    .fetch_all(pool)
+    .await?;
+
+    let mut fx: HashMap<Currency, Vec<(Date, Decimal)>> = HashMap::new();
+    for row in fx_rows {
+        let ccy_s: String = row.get("currency");
+        let Ok(currency) = ccy_s.parse::<Currency>() else {
+            continue;
+        };
+        let date_s: String = row.get("date");
+        let fmt = format_description!("[year]-[month]-[day]");
+        let date = Date::parse(&date_s, fmt)
+            .map_err(|e| StorageError::Decode(format!("invalid fx date {date_s:?}: {e}")))?;
+        let rate_s: String = row.get("rate_to_cad");
+        let rate: Decimal = rate_s
+            .parse()
+            .map_err(|e| StorageError::Decode(format!("invalid fx rate {rate_s:?}: {e}")))?;
+        fx.entry(currency).or_default().push((date, rate));
+    }
+
+    // Transactions in window plus the account's kind (to decide which sign
+    // counts as spending) and name (for the chart legend).
+    let txn_rows = sqlx::query(
+        "SELECT t.account_id,
+                a.name AS account_name,
+                a.kind AS account_kind,
+                CAST(t.amount AS TEXT) AS amount,
+                t.currency,
+                substr(t.posted_at, 1, 10) AS posted_date
+         FROM transactions t
+         JOIN accounts a ON a.id = t.account_id
+         WHERE substr(t.posted_at, 1, 10) >= ?1
+           AND substr(t.posted_at, 1, 10) <= ?2",
+    )
+    .bind(window_start.to_string())
+    .bind(today.to_string())
+    .fetch_all(pool)
+    .await?;
+
+    let buckets = granularity.enumerate(window_start, today);
+    let bucket_index: HashMap<&str, usize> = buckets
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i))
+        .collect();
+
+    // (account_id, account_name) -> Vec<Decimal> aligned with `buckets`.
+    let mut acct_data: BTreeMap<i64, (String, Vec<Decimal>)> = BTreeMap::new();
+
+    for row in txn_rows {
+        let account_id: i64 = row.get("account_id");
+        let account_name: String = row.get("account_name");
+        let kind_s: String = row.get("account_kind");
+        let kind: AccountKind = kind_s
+            .parse()
+            .map_err(|_| StorageError::Decode(format!("unknown account kind {kind_s:?}")))?;
+        let amount_s: String = row.get("amount");
+        let amount: Decimal = amount_s
+            .parse()
+            .map_err(|e| StorageError::Decode(format!("invalid amount {amount_s:?}: {e}")))?;
+        let ccy_s: String = row.get("currency");
+        let currency: Currency = ccy_s
+            .parse()
+            .map_err(|_| StorageError::Decode(format!("unsupported currency {ccy_s:?}")))?;
+        let date_s: String = row.get("posted_date");
+        let fmt = format_description!("[year]-[month]-[day]");
+        let date = Date::parse(&date_s, fmt)
+            .map_err(|e| StorageError::Decode(format!("invalid posted_date {date_s:?}: {e}")))?;
+
+        // Spending in the "how much I paid" sense: positive charge on a
+        // credit card, negative movement on an asset account. Negative CC
+        // entries are refunds/payments — excluded per the charter.
+        let spend = match kind {
+            AccountKind::CreditCard if amount.is_sign_positive() => amount,
+            AccountKind::Cash | AccountKind::Brokerage if amount.is_sign_negative() => -amount,
+            _ => continue,
+        };
+
+        let cad = if currency == Currency::Cad {
+            spend
+        } else {
+            match fx_lookup(&fx, currency, date) {
+                Some(rate) => spend * rate,
+                None => {
+                    tracing::warn!(
+                        currency = %currency,
+                        date = %date,
+                        "no FX rate cached; excluding transaction from spending chart"
+                    );
+                    continue;
+                }
+            }
+        };
+
+        let bucket_key = granularity.bucket_of(date);
+        let Some(&i) = bucket_index.get(bucket_key.as_str()) else {
+            continue;
+        };
+        let entry = acct_data
+            .entry(account_id)
+            .or_insert_with(|| (account_name.clone(), vec![Decimal::ZERO; buckets.len()]));
+        entry.1[i] += cad;
+    }
+
+    // Drop accounts whose every bucket is zero — they add a legend entry but
+    // nothing to stack.
+    let series: Vec<AccountSeries> = acct_data
+        .into_iter()
+        .filter(|(_, (_, d))| d.iter().any(|v| !v.is_zero()))
+        .map(|(account_id, (account_name, data))| AccountSeries {
+            account_id,
+            account_name,
+            data,
+        })
+        .collect();
+
+    Ok(BucketedSpending { buckets, series })
+}
+
+/// Forward-fill: return the rate for the latest cached date `<= target`.
+fn fx_lookup(
+    fx: &std::collections::HashMap<Currency, Vec<(Date, Decimal)>>,
+    currency: Currency,
+    target: Date,
+) -> Option<Decimal> {
+    let series = fx.get(&currency)?;
+    // `partition_point` gives the first index where date > target; the rate
+    // we want is the element just before.
+    let idx = series.partition_point(|(d, _)| *d <= target);
+    if idx == 0 {
+        None
+    } else {
+        Some(series[idx - 1].1)
+    }
 }
 
 /// List transactions, newest first. `account_id` filters to a single account.
@@ -688,5 +983,263 @@ mod tests {
         let balances = account_balances(&pool).await.unwrap();
         // No CAD transactions, no anchor → account omitted from the map.
         assert_eq!(balances.get(&acct).copied(), None);
+    }
+
+    use time::macros::date;
+
+    fn dec(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    async fn seed_spend_txn(
+        pool: &SqlitePool,
+        account_id: i64,
+        posted_at: &str,
+        amount: &str,
+        currency: &str,
+        tag: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO transactions
+               (account_id, posted_at, amount, currency,
+                description_raw, source_row_hash)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(account_id)
+        .bind(posted_at)
+        .bind(amount)
+        .bind(currency)
+        .bind(tag)
+        .bind(format!("seed-{tag}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_fx(pool: &SqlitePool, currency: &str, date: &str, rate: &str) {
+        sqlx::query("INSERT INTO fx_rates (date, currency, rate_to_cad) VALUES (?, ?, ?)")
+            .bind(date)
+            .bind(currency)
+            .bind(rate)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn granularity_bucket_of_groups_correctly() {
+        // Feb 20 2026 is a Friday; ISO Monday is Feb 16.
+        assert_eq!(
+            Granularity::Day.bucket_of(date!(2026 - 02 - 20)),
+            "2026-02-20"
+        );
+        assert_eq!(
+            Granularity::Week.bucket_of(date!(2026 - 02 - 20)),
+            "2026-02-16"
+        );
+        assert_eq!(
+            Granularity::Month.bucket_of(date!(2026 - 02 - 20)),
+            "2026-02"
+        );
+        assert_eq!(Granularity::Year.bucket_of(date!(2026 - 02 - 20)), "2026");
+    }
+
+    #[test]
+    fn granularity_enumerate_is_inclusive_and_contiguous() {
+        let buckets = Granularity::Month.enumerate(date!(2025 - 11 - 15), date!(2026 - 02 - 03));
+        assert_eq!(buckets, vec!["2025-11", "2025-12", "2026-01", "2026-02"]);
+
+        let buckets = Granularity::Day.enumerate(date!(2026 - 01 - 30), date!(2026 - 02 - 02));
+        assert_eq!(
+            buckets,
+            vec!["2026-01-30", "2026-01-31", "2026-02-01", "2026-02-02"]
+        );
+
+        let buckets = Granularity::Year.enumerate(date!(2024 - 07 - 01), date!(2026 - 03 - 03));
+        assert_eq!(buckets, vec!["2024", "2025", "2026"]);
+    }
+
+    #[tokio::test]
+    async fn spending_by_bucket_sums_credit_card_charges_and_drops_payments() {
+        // Two Rogers charges in March, one payment. Only the charges count.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Rogers WE', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        seed_spend_txn(&pool, acct, "2026-03-05T00:00:00Z", "30.00", "CAD", "a").await;
+        seed_spend_txn(&pool, acct, "2026-03-20T00:00:00Z", "70.00", "CAD", "b").await;
+        seed_spend_txn(&pool, acct, "2026-03-25T00:00:00Z", "-500.00", "CAD", "pay").await;
+
+        let got = spending_by_bucket_cad(
+            &pool,
+            Granularity::Month,
+            date!(2026 - 01 - 01),
+            date!(2026 - 03 - 31),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.buckets, vec!["2026-01", "2026-02", "2026-03"]);
+        assert_eq!(got.series.len(), 1);
+        let s = &got.series[0];
+        assert_eq!(s.account_name, "Rogers WE");
+        assert_eq!(s.data, vec![dec("0"), dec("0"), dec("100.00")]);
+    }
+
+    #[tokio::test]
+    async fn spending_by_bucket_converts_non_cad_to_cad_via_fx() {
+        // USD charge on Apr 2 2026; FX rate is 1.37 that day → 13.70 CAD.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('USD Card', 'Rogers', 'CreditCard', 'USD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        seed_fx(&pool, "USD", "2026-04-02", "1.37").await;
+        seed_spend_txn(&pool, acct, "2026-04-02T12:00:00Z", "10.00", "USD", "usd").await;
+
+        let got = spending_by_bucket_cad(
+            &pool,
+            Granularity::Month,
+            date!(2026 - 04 - 01),
+            date!(2026 - 04 - 30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.series.len(), 1);
+        assert_eq!(got.series[0].data, vec![dec("13.70")]);
+    }
+
+    #[tokio::test]
+    async fn spending_by_bucket_forward_fills_fx_over_weekends() {
+        // Weekend charge (Apr 4 = Saturday). Only the Friday rate is cached;
+        // the conversion must fall back to it.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('EUR Card', 'Rogers', 'CreditCard', 'EUR') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        seed_fx(&pool, "EUR", "2026-04-03", "1.50").await; // Friday
+        seed_spend_txn(&pool, acct, "2026-04-04T10:00:00Z", "20.00", "EUR", "sat").await;
+
+        let got = spending_by_bucket_cad(
+            &pool,
+            Granularity::Month,
+            date!(2026 - 04 - 01),
+            date!(2026 - 04 - 30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.series[0].data, vec![dec("30.00")]); // 20 * 1.50
+    }
+
+    #[tokio::test]
+    async fn spending_by_bucket_skips_txn_when_no_fx_rate_on_or_before() {
+        // USD charge before any cached rate exists: skipped, not errored.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('USD', 'X', 'CreditCard', 'USD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        seed_fx(&pool, "USD", "2026-04-10", "1.37").await;
+        seed_spend_txn(&pool, acct, "2026-04-01T00:00:00Z", "10.00", "USD", "early").await;
+
+        let got = spending_by_bucket_cad(
+            &pool,
+            Granularity::Month,
+            date!(2026 - 04 - 01),
+            date!(2026 - 04 - 30),
+        )
+        .await
+        .unwrap();
+        // Skipped → the account contributes zero and is filtered out entirely.
+        assert!(got.series.is_empty(), "got {:?}", got.series);
+    }
+
+    #[tokio::test]
+    async fn spending_by_bucket_cash_account_counts_negative_as_outflow() {
+        // Cash account: withdrawals (negative) are spending; deposits (positive)
+        // are not.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        seed_spend_txn(&pool, acct, "2026-03-05T00:00:00Z", "-40.00", "CAD", "w").await;
+        seed_spend_txn(&pool, acct, "2026-03-10T00:00:00Z", "100.00", "CAD", "d").await;
+
+        let got = spending_by_bucket_cad(
+            &pool,
+            Granularity::Month,
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.series.len(), 1);
+        assert_eq!(got.series[0].data, vec![dec("40.00")]);
+    }
+
+    #[tokio::test]
+    async fn spending_by_bucket_drops_accounts_with_zero_spend() {
+        // A second account exists but only has a payment (refund-shaped);
+        // it must not appear in series even though other accounts do.
+        let pool = open_in_memory().await.unwrap();
+        let charger: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Spender', 'X', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let refunder: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('NoSpend', 'X', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        seed_spend_txn(&pool, charger, "2026-03-05T00:00:00Z", "10.00", "CAD", "a").await;
+        seed_spend_txn(
+            &pool,
+            refunder,
+            "2026-03-06T00:00:00Z",
+            "-50.00",
+            "CAD",
+            "r",
+        )
+        .await;
+
+        let got = spending_by_bucket_cad(
+            &pool,
+            Granularity::Month,
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.series.len(), 1);
+        assert_eq!(got.series[0].account_name, "Spender");
     }
 }

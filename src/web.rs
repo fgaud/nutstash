@@ -5,12 +5,13 @@ use std::collections::HashMap;
 
 use axum::extract::{Form, Multipart, Path, Query, State};
 use axum::response::Redirect;
-use maud::{html, Markup, DOCTYPE};
+use maud::{html, Markup, PreEscaped, DOCTYPE};
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use time::OffsetDateTime;
 
 use crate::http::{AppState, WebError};
-use crate::storage::repo::{self, TransactionListItem};
+use crate::storage::repo::{self, Granularity, TransactionListItem};
 use crate::{Account, AccountId, AccountKind, Currency};
 
 const ACCOUNT_KINDS: &[AccountKind] = &[
@@ -530,6 +531,294 @@ pub async fn transactions_page(
     ))
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct SpendingQuery {
+    /// `day` | `week` | `month` | `year`. Defaults to `month`.
+    #[serde(default)]
+    pub g: Option<String>,
+    /// Inclusive window start, `YYYY-MM-DD`. Empty / missing / invalid falls
+    /// back to the per-granularity default.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Inclusive window end. Empty / missing / invalid falls back to today.
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
+/// Stacked-bar spending chart. Granularity picks the bucket width (day /
+/// week / month / year); the time range is either a preset (see the preset
+/// links in the UI) or a free-form from/to pair.
+///
+/// Amounts are rendered in CAD — non-CAD transactions are converted using
+/// the cached Bank of Canada rate for the posted date (forward-filled).
+/// `fx_rates` must be populated up through today; see `fx::ensure_rates_through`.
+pub async fn spending_page(
+    Query(q): Query<SpendingQuery>,
+    State(state): State<AppState>,
+) -> Result<Markup, WebError> {
+    let granularity =
+        q.g.as_deref()
+            .and_then(Granularity::parse)
+            .unwrap_or(Granularity::Month);
+
+    // UTC date per the product decision: every transaction's posted_at is
+    // already stored with an explicit offset, and bucketing by the UTC
+    // date keeps the series stable regardless of where the user runs the
+    // server from.
+    let today = OffsetDateTime::now_utc().date();
+    let window_end = parse_ymd(q.to.as_deref()).unwrap_or(today);
+    let default_start = granularity.window_start(window_end);
+    let window_start = parse_ymd(q.from.as_deref()).unwrap_or(default_start);
+    // Tolerate a reversed range by swapping rather than returning empty — it's
+    // the gentler UX when someone fat-fingers the date inputs.
+    let (window_start, window_end) = if window_start > window_end {
+        (window_end, window_start)
+    } else {
+        (window_start, window_end)
+    };
+
+    // Best-effort: top up the FX cache for any non-CAD currencies that show
+    // up in the window. On first run this does one small HTTP call per
+    // currency; thereafter `ensure_rates_through` is a no-op because the
+    // cache already covers `window_end`. If BoC is unreachable we log and
+    // press on — the chart renders with whatever's cached, and any uncached
+    // days get dropped (with a warning) inside `spending_by_bucket_cad`.
+    if let Err(e) = refresh_fx_for_window(&state.pool, window_start, window_end).await {
+        tracing::warn!(error = %e, "fx refresh failed; rendering with cached rates");
+    }
+
+    let data =
+        repo::spending_by_bucket_cad(&state.pool, granularity, window_start, window_end).await?;
+
+    // Pre-serialize the Chart.js payload on the server. Decimal → string so
+    // we don't silently round cents, then Chart.js parses the string as a
+    // number. Account IDs / names are safe JSON.
+    let labels_json = serde_json::to_string(&data.buckets).unwrap_or_else(|_| "[]".into());
+    let datasets: Vec<_> = data
+        .series
+        .iter()
+        .map(|s| {
+            let color = palette_color(s.account_id);
+            let values: Vec<String> = s.data.iter().map(|v| v.to_string()).collect();
+            serde_json::json!({
+                "label": s.account_name,
+                "data": values,
+                "backgroundColor": color,
+                "stack": "s",
+            })
+        })
+        .collect();
+    let datasets_json = serde_json::to_string(&datasets).unwrap_or_else(|_| "[]".into());
+
+    let chart_js = format!(
+        r#"
+        const ctx = document.getElementById('spending-chart');
+        new Chart(ctx, {{
+            type: 'bar',
+            data: {{ labels: {labels_json}, datasets: {datasets_json} }},
+            options: {{
+                responsive: true,
+                datasets: {{ bar: {{ barPercentage: 1.0, categoryPercentage: 0.98 }} }},
+                scales: {{
+                    x: {{ stacked: true }},
+                    y: {{ stacked: true, beginAtZero: true,
+                          ticks: {{ callback: (v) => v.toLocaleString() + ' CAD' }} }}
+                }},
+                plugins: {{
+                    tooltip: {{
+                        callbacks: {{
+                            label: (c) => c.dataset.label + ': ' +
+                                Number(c.parsed.y).toFixed(2) + ' CAD'
+                        }}
+                    }}
+                }}
+            }}
+        }});
+        "#
+    );
+
+    let empty = data.series.is_empty();
+    let from_value = window_start.to_string();
+    let to_value = window_end.to_string();
+    Ok(layout(
+        "Spending",
+        html! {
+            h1 { "Spending" }
+            form.filters method="get" action="/spending" {
+                label {
+                    "Granularity "
+                    select name="g" onchange="this.form.submit()" {
+                        @for g in [Granularity::Day, Granularity::Week, Granularity::Month, Granularity::Year] {
+                            option value=(g.as_str()) selected[g == granularity] {
+                                (granularity_label(g))
+                            }
+                        }
+                    }
+                }
+                label {
+                    "From "
+                    input type="date" name="from" value=(from_value);
+                }
+                label {
+                    "To "
+                    input type="date" name="to" value=(to_value);
+                }
+                button type="submit" { "Update" }
+            }
+            div.presets {
+                "Presets: "
+                @for p in RANGE_PRESETS {
+                    a href=(preset_href(granularity, p, today)) { (p.label) }
+                }
+            }
+            @if empty {
+                p.empty {
+                    "No spending in this window. Import some statements first, "
+                    "or widen the granularity."
+                }
+            } @else {
+                div.chart-wrap {
+                    canvas id="spending-chart" {}
+                }
+                script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" {}
+                script { (PreEscaped(chart_js)) }
+            }
+        },
+    ))
+}
+
+/// For each non-CAD currency that appears in `[start, today]`, ensure the
+/// cache has rates up to `today`. Called best-effort from `spending_page`.
+async fn refresh_fx_for_window(
+    pool: &sqlx::SqlitePool,
+    start: time::Date,
+    today: time::Date,
+) -> Result<(), anyhow::Error> {
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT DISTINCT t.currency
+         FROM transactions t
+         WHERE t.currency != 'CAD'
+           AND substr(t.posted_at, 1, 10) >= ?1
+           AND substr(t.posted_at, 1, 10) <= ?2",
+    )
+    .bind(start.to_string())
+    .bind(today.to_string())
+    .fetch_all(pool)
+    .await?;
+
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let client = crate::fx::ValetClient::new();
+    for row in rows {
+        let ccy_s: String = row.get("currency");
+        let Ok(currency) = ccy_s.parse::<Currency>() else {
+            continue;
+        };
+        crate::fx::ensure_rates_through(pool, &client, currency, today, start).await?;
+    }
+    Ok(())
+}
+
+/// One preset time range. `months` is the nominal window length; `None`
+/// means "all time" (rendered by leaving `from` blank so the server-side
+/// default logic goes as far back as it needs to cover all transactions).
+struct RangePreset {
+    label: &'static str,
+    months: Option<u32>,
+}
+
+const RANGE_PRESETS: &[RangePreset] = &[
+    RangePreset {
+        label: "1m",
+        months: Some(1),
+    },
+    RangePreset {
+        label: "3m",
+        months: Some(3),
+    },
+    RangePreset {
+        label: "6m",
+        months: Some(6),
+    },
+    RangePreset {
+        label: "1y",
+        months: Some(12),
+    },
+    RangePreset {
+        label: "2y",
+        months: Some(24),
+    },
+    RangePreset {
+        label: "5y",
+        months: Some(60),
+    },
+    RangePreset {
+        label: "All",
+        months: None,
+    },
+];
+
+/// Build a `/spending?g=…&from=…&to=…` URL for a preset click. Preserves the
+/// current granularity so the user doesn't lose their bucket width when
+/// changing windows. "All" emits no `from` — the server falls back to the
+/// per-granularity default, which is wide enough for a personal ledger.
+fn preset_href(g: Granularity, preset: &RangePreset, today: time::Date) -> String {
+    let mut s = form_urlencoded::Serializer::new(String::new());
+    s.append_pair("g", g.as_str());
+    s.append_pair("to", &today.to_string());
+    if let Some(months) = preset.months {
+        let from = subtract_months(today, months);
+        s.append_pair("from", &from.to_string());
+    }
+    format!("/spending?{}", s.finish())
+}
+
+/// Subtract `months` calendar months from `d`. Clamps the day-of-month to
+/// the target month's last day (so "Mar 31 - 1 month" → Feb 28/29).
+fn subtract_months(d: time::Date, months: u32) -> time::Date {
+    let total = i32::from(u8::from(d.month())) - 1 - months as i32;
+    let years = total.div_euclid(12);
+    let month_idx = total.rem_euclid(12) as u8;
+    let year = d.year() + years;
+    let month = time::Month::try_from(month_idx + 1).unwrap();
+    let last_day = month.length(year);
+    let day = d.day().min(last_day);
+    time::Date::from_calendar_date(year, month, day).unwrap()
+}
+
+/// Parse a `YYYY-MM-DD` string from a query param. Empty / missing / invalid
+/// all return `None` so the caller can fall back to a default.
+fn parse_ymd(s: Option<&str>) -> Option<time::Date> {
+    let s = s?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let fmt = time::macros::format_description!("[year]-[month]-[day]");
+    time::Date::parse(s, fmt).ok()
+}
+
+fn granularity_label(g: Granularity) -> &'static str {
+    match g {
+        Granularity::Day => "Daily (30 days)",
+        Granularity::Week => "Weekly (12 weeks)",
+        Granularity::Month => "Monthly (12 months)",
+        Granularity::Year => "Yearly (5 years)",
+    }
+}
+
+/// Deterministic per-account colour so the same card lands on the same hue
+/// across page loads. Chart.js doesn't pick palettes by default; any stable
+/// mapping will do. 12 hand-picked hues, indexed modulo.
+fn palette_color(account_id: i64) -> &'static str {
+    const PALETTE: &[&str] = &[
+        "#4269d0", "#efb118", "#ff725c", "#6cc5b0", "#3ca951", "#ff8ab7", "#a463f2", "#97bbf5",
+        "#9c6b4e", "#9498a0",
+    ];
+    PALETTE[(account_id.unsigned_abs() as usize) % PALETTE.len()]
+}
+
 fn transaction_row(t: &TransactionListItem) -> Markup {
     let date = t.posted_at.date();
     // For asset accounts (Cash, Brokerage) a positive amount means money in →
@@ -572,6 +861,7 @@ fn layout(title: &str, body: Markup) -> Markup {
                 nav {
                     a href="/accounts" { "Accounts" }
                     a href="/transactions" { "Transactions" }
+                    a href="/spending" { "Spending" }
                 }
                 main { (body) }
             }
@@ -619,4 +909,8 @@ h1 { margin: 0 0 1rem; font-size: 1.25rem; }
 .btn { font: inherit; padding: .25rem .55rem; border: 1px solid color-mix(in srgb, CanvasText 25%, transparent); border-radius: .25rem; background: Canvas; color: CanvasText; text-decoration: none; cursor: pointer; }
 .btn.danger { border-color: var(--neg); color: var(--neg); }
 .btn.danger:hover { background: color-mix(in srgb, var(--neg) 12%, transparent); }
+.chart-wrap { max-width: 56rem; }
+.presets { margin: 0 0 1rem; font-size: .85rem; display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; color: color-mix(in srgb, CanvasText 60%, transparent); }
+.presets a { padding: .15rem .4rem; border: 1px solid color-mix(in srgb, CanvasText 25%, transparent); border-radius: .25rem; text-decoration: none; color: inherit; }
+.presets a:hover { background: color-mix(in srgb, CanvasText 8%, transparent); }
 "#;

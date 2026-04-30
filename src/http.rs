@@ -39,6 +39,7 @@ pub fn router(state: AppState) -> Router {
             post(web::import_into_account).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
         )
         .route("/transactions", get(web::transactions_page))
+        .route("/spending", get(web::spending_page))
         .with_state(state)
 }
 
@@ -1043,6 +1044,165 @@ mod tests {
         assert_eq!(row.0, "New Name");
         assert_eq!(row.1, "Brokerage");
         assert_eq!(row.2, "USD");
+    }
+
+    #[tokio::test]
+    async fn spending_page_renders_empty_state_with_nav_link() {
+        let pool = open_in_memory().await.unwrap();
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, "/spending").await;
+        assert_eq!(status, StatusCode::OK);
+        // Nav always has Spending.
+        assert!(
+            body.contains(r#"href="/spending""#),
+            "nav link missing: {body}"
+        );
+        // Empty state (no transactions in window).
+        assert!(body.contains("No spending in this window"), "body: {body}");
+        assert!(
+            !body.contains("<canvas"),
+            "canvas should not render with empty data"
+        );
+    }
+
+    #[tokio::test]
+    async fn spending_page_renders_chart_payload_with_account_series() {
+        // A CAD charge on a credit card within the default monthly window
+        // (last 12 months) should land in the Chart.js dataset emitted into
+        // the page. Posted in the current month so it's always in-window.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Rogers WE', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        // Use today's date (UTC) so the row is always in the default monthly
+        // window regardless of when the suite runs.
+        let today = time::OffsetDateTime::now_utc().date();
+        let posted_at = format!("{today}T12:00:00Z");
+        sqlx::query(
+            "INSERT INTO transactions (account_id, posted_at, amount, currency,
+                 description_raw, source_row_hash)
+             VALUES (?, ?, '42.00', 'CAD', 'x', 'sp-1')",
+        )
+        .bind(acct)
+        .bind(&posted_at)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, "/spending").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"id="spending-chart""#),
+            "canvas missing: {body}"
+        );
+        assert!(body.contains("Rogers WE"), "dataset label missing: {body}");
+        // Chart.js payload encodes the amount as a decimal string. Accept
+        // either "42" (after `Decimal::ZERO += 42.00` normalizes scale) or
+        // "42.00" — both are correct numbers that Chart.js will parse.
+        assert!(
+            body.contains(r#""data":["#) && (body.contains("\"42\"") || body.contains("\"42.00\"")),
+            "amount missing in chart data: {body}"
+        );
+        assert!(
+            body.contains("cdn.jsdelivr.net/npm/chart.js"),
+            "chart.js cdn link missing: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spending_page_honors_custom_from_to_window() {
+        // Two charges: one inside the custom window, one outside. Only the
+        // in-window charge should appear in the chart payload.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Rogers WE', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        sqlx::query(
+            "INSERT INTO transactions (account_id, posted_at, amount, currency,
+                 description_raw, source_row_hash)
+             VALUES (?, '2026-03-10T00:00:00Z', '11.00', 'CAD', 'in', 'sp-in'),
+                    (?, '2026-05-10T00:00:00Z', '77.00', 'CAD', 'out', 'sp-out')",
+        )
+        .bind(acct)
+        .bind(acct)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, "/spending?g=month&from=2026-03-01&to=2026-03-31").await;
+        assert_eq!(status, StatusCode::OK);
+        // In-window charge present, out-of-window absent.
+        assert!(
+            body.contains("\"11\"") || body.contains("\"11.00\""),
+            "in-window amount missing: {body}"
+        );
+        assert!(
+            !body.contains("\"77\"") && !body.contains("\"77.00\""),
+            "out-of-window amount must not appear: {body}"
+        );
+        // The date inputs should echo the submitted values.
+        assert!(
+            body.contains(r#"name="from" value="2026-03-01""#),
+            "from input missing submitted value: {body}"
+        );
+        assert!(
+            body.contains(r#"name="to" value="2026-03-31""#),
+            "to input missing submitted value: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spending_page_renders_preset_links_preserving_granularity() {
+        let pool = open_in_memory().await.unwrap();
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, "/spending?g=week").await;
+        assert_eq!(status, StatusCode::OK);
+        // A few representative presets exist and carry the current granularity.
+        assert!(body.contains(">1m</a>"), "1m preset missing: {body}");
+        assert!(body.contains(">All</a>"), "All preset missing: {body}");
+        // Links carry g=week so the preset click keeps the current bucket width.
+        assert!(
+            body.matches("g=week").count() >= 2,
+            "preset links should preserve granularity=week: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spending_page_honors_granularity_query_param() {
+        let pool = open_in_memory().await.unwrap();
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, "/spending?g=week").await;
+        assert_eq!(status, StatusCode::OK);
+        // The <option> for `week` should be marked `selected`.
+        let week_pos = body.find(r#"value="week""#).expect("week option");
+        let tail = &body[week_pos..];
+        assert!(
+            tail.starts_with("value=\"week\" selected"),
+            "week should be selected: {}",
+            &tail[..40]
+        );
     }
 
     #[tokio::test]
