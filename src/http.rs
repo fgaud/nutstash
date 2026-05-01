@@ -912,6 +912,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn import_upload_continues_past_bad_file_and_reports_it() {
+        // Mixed batch: one good Rogers CSV + one file whose bytes the
+        // chosen importer rejects. The good file must still import; the
+        // flash must include both the success summary and the error.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let app = router(AppState {
+            pool: Arc::new(pool.clone()),
+        });
+
+        let good_csv = include_bytes!("../tests/fixtures/rogers_sample.csv");
+        // Header-less two-row file: the Rogers deserializer treats line 1
+        // as the header and then fails on line 2 because the column names
+        // don't include the required `Date`.
+        let bad_bytes = b"2026-03-15,TEST GROCER,100.00,,\n2026-03-16,TEST CAFE,50.00,,\n";
+        let boundary = "----nutstashboundary";
+        let body = multipart_body_many(
+            boundary,
+            "rogers",
+            &[("good.csv", good_csv), ("bad.csv", bad_bytes)],
+        );
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/accounts/{acct}/import"))
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let location = res.headers().get("location").unwrap().to_str().unwrap();
+        assert!(location.contains("imported="), "loc: {location}");
+        assert!(location.contains("files=1"), "loc: {location}");
+        assert!(location.contains("inserted=4"), "loc: {location}");
+        assert!(location.contains("error="), "loc: {location}");
+        assert!(location.contains("bad.csv"), "loc: {location}");
+
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            count.0, 4,
+            "good file must persist even though bad file failed"
+        );
+    }
+
+    #[tokio::test]
     async fn accounts_page_offers_rogers_pdf_option_and_accepts_pdfs() {
         let pool = open_in_memory().await.unwrap();
         seed_data(&pool).await;

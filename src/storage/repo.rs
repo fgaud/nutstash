@@ -55,11 +55,12 @@ pub async fn account_balances(
 ) -> Result<std::collections::HashMap<i64, Decimal>, StorageError> {
     use std::collections::HashMap;
 
-    // Fetch every (account, previous_balance, period_start) tuple from the
-    // rogers_pdf imports that have both values, then pick the minimum
-    // period_start per account in Rust. Doing this in SQL with GROUP BY
-    // would require a window function or self-join — in-Rust selection is
-    // clearer and the cardinality is low (one row per imported statement).
+    // Fetch every (account, previous_balance, period_start) tuple from PDF
+    // statement imports (rogers_pdf, cibc_pdf) that have both values, then
+    // pick the minimum period_start per account in Rust. Doing this in SQL
+    // with GROUP BY would require a window function or self-join —
+    // in-Rust selection is clearer and the cardinality is low (one row per
+    // imported statement).
     //
     // The JOIN onto `transactions` is how we discover which account each
     // import belongs to (the `imports` table has no `account_id` column).
@@ -84,7 +85,7 @@ pub async fn account_balances(
          FROM imports i
          JOIN transactions t ON t.import_id = i.id
          JOIN accounts     a ON a.id = t.account_id
-         WHERE i.source_kind = 'rogers_pdf'
+         WHERE i.source_kind IN ('rogers_pdf', 'cibc_pdf')
            AND i.previous_balance IS NOT NULL
            AND i.period_start     IS NOT NULL
            AND t.currency = a.currency",
@@ -835,10 +836,12 @@ mod tests {
         assert!(!delete_account(&pool, AccountId(999)).await.unwrap());
     }
 
-    /// Insert a `rogers_pdf` import row with the given statement metadata and
-    /// return its id. The companion `seed_pdf_txn` pegs transactions to it.
+    /// Insert a PDF-statement import row with the given statement metadata
+    /// and return its id. The companion `seed_pdf_txn` pegs transactions to
+    /// it. `source_kind` is `rogers_pdf` or `cibc_pdf`.
     async fn seed_pdf_import(
         pool: &SqlitePool,
+        source_kind: &str,
         previous_balance: &str,
         new_balance: &str,
         period_start: &str,
@@ -848,9 +851,10 @@ mod tests {
             "INSERT INTO imports
                (source_kind, file_path, row_count, status,
                 previous_balance, new_balance, period_start, period_end)
-             VALUES ('rogers_pdf', 'synth.pdf', 0, 'completed', ?, ?, ?, ?)
+             VALUES (?, 'synth.pdf', 0, 'completed', ?, ?, ?, ?)
              RETURNING id",
         )
+        .bind(source_kind)
         .bind(previous_balance)
         .bind(new_balance)
         .bind(period_start)
@@ -903,8 +907,24 @@ mod tests {
         .unwrap()
         .get(0);
 
-        let jan = seed_pdf_import(&pool, "500.00", "600.00", "2026-01-01", "2026-01-31").await;
-        let feb = seed_pdf_import(&pool, "600.00", "650.00", "2026-02-01", "2026-02-28").await;
+        let jan = seed_pdf_import(
+            &pool,
+            "rogers_pdf",
+            "500.00",
+            "600.00",
+            "2026-01-01",
+            "2026-01-31",
+        )
+        .await;
+        let feb = seed_pdf_import(
+            &pool,
+            "rogers_pdf",
+            "600.00",
+            "650.00",
+            "2026-02-01",
+            "2026-02-28",
+        )
+        .await;
 
         // Predates the anchor — must be excluded from the sum.
         seed_pdf_txn(&pool, acct, jan, "2025-12-15T00:00:00Z", "42.00", "old").await;
@@ -915,6 +935,38 @@ mod tests {
         let balances = account_balances(&pool).await.unwrap();
         // 500 (anchor) + 100 (Jan) + 50 (Feb) = 650.00
         assert_eq!(balances.get(&acct).copied(), Some(Decimal::new(65000, 2)));
+    }
+
+    #[tokio::test]
+    async fn account_balance_anchors_on_oldest_cibc_pdf_statement() {
+        // Same invariant as the Rogers test, but proves the anchor query
+        // also recognizes `cibc_pdf` imports.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('A', 'CIBC', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+
+        let feb = seed_pdf_import(
+            &pool,
+            "cibc_pdf",
+            "500.00",
+            "539.63",
+            "2026-02-01",
+            "2026-02-28",
+        )
+        .await;
+        // Predates the anchor — excluded.
+        seed_pdf_txn(&pool, acct, feb, "2026-01-15T00:00:00Z", "42.00", "old").await;
+        seed_pdf_txn(&pool, acct, feb, "2026-02-10T00:00:00Z", "39.63", "feb").await;
+
+        let balances = account_balances(&pool).await.unwrap();
+        // 500 (anchor) + 39.63 = 539.63
+        assert_eq!(balances.get(&acct).copied(), Some(Decimal::new(53963, 2)));
     }
 
     #[tokio::test]
@@ -965,7 +1017,15 @@ mod tests {
         .unwrap()
         .get(0);
 
-        let jan = seed_pdf_import(&pool, "500.00", "600.00", "2026-01-01", "2026-01-31").await;
+        let jan = seed_pdf_import(
+            &pool,
+            "rogers_pdf",
+            "500.00",
+            "600.00",
+            "2026-01-01",
+            "2026-01-31",
+        )
+        .await;
         // USD transaction — currency-mismatched; neither sum nor anchor
         // should see it.
         sqlx::query(

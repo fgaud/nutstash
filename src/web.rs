@@ -313,6 +313,8 @@ pub async fn import_into_account(
 
     let acct = AccountId(account_id);
     let mut totals = crate::import::ImportSummary::default();
+    let mut errors: Vec<String> = Vec::new();
+    let mut successes: usize = 0;
     for (label, bytes) in &files {
         // "auto" picks the importer per-file by content-sniffing, so a
         // mixed batch (e.g. one PDF + one CSV) imports without the user
@@ -322,10 +324,11 @@ pub async fn import_into_account(
                 Some(k) => k,
                 None => {
                     let name = label.as_deref().unwrap_or("file");
-                    return Ok(import_error_redirect(&format!(
+                    errors.push(format!(
                         "{name}: {}",
                         crate::import::ImportError::DetectionFailed
-                    )));
+                    ));
+                    continue;
                 }
             },
             other => match other.parse::<crate::import::ImportKind>() {
@@ -333,6 +336,10 @@ pub async fn import_into_account(
                 Err(_) => return Ok(import_error_redirect(&format!("unknown source {other:?}"))),
             },
         };
+        // Each importer owns its own tx, so a mid-batch failure doesn't
+        // roll back the files that succeeded earlier. Per-row dedup makes
+        // it safe for the user to re-upload the full set after fixing a
+        // bad file.
         let result =
             crate::import::import_bytes_as(&state.pool, acct, kind, bytes, label.as_deref()).await;
         match result {
@@ -340,15 +347,20 @@ pub async fn import_into_account(
                 totals.total += s.total;
                 totals.inserted += s.inserted;
                 totals.skipped_duplicates += s.skipped_duplicates;
+                successes += 1;
             }
             Err(e) => {
-                // Partial inserts from earlier files in this batch stay
-                // committed (each importer owns its own tx). Dedup on
-                // source_row_hash makes re-uploading the whole set safe.
                 let name = label.as_deref().unwrap_or("file");
-                return Ok(import_error_redirect(&format!("{name}: {e}")));
+                errors.push(format!("{name}: {e}"));
             }
         }
+    }
+
+    // If every file failed, suppress the success banner and show just the
+    // error list — otherwise the user sees "Imported into X from 0 file(s)"
+    // which reads like a silent no-op.
+    if successes == 0 {
+        return Ok(import_error_redirect(&errors.join("; ")));
     }
 
     // Look up the account name for the flash message so the user sees which
@@ -360,14 +372,17 @@ pub async fn import_into_account(
         .map(|a| a.name.clone())
         .unwrap_or_else(|| format!("#{account_id}"));
 
-    let qs = form_urlencoded::Serializer::new(String::new())
-        .append_pair("imported", &name)
-        .append_pair("files", &files.len().to_string())
+    let mut qs = form_urlencoded::Serializer::new(String::new());
+    qs.append_pair("imported", &name)
+        .append_pair("files", &successes.to_string())
         .append_pair("total", &totals.total.to_string())
         .append_pair("inserted", &totals.inserted.to_string())
-        .append_pair("skipped", &totals.skipped_duplicates.to_string())
-        .finish();
-    Ok(Redirect::to(&format!("/accounts?{qs}")))
+        .append_pair("skipped", &totals.skipped_duplicates.to_string());
+    if !errors.is_empty() {
+        // Both banners render — success summary plus a red failure list.
+        qs.append_pair("error", &errors.join("; "));
+    }
+    Ok(Redirect::to(&format!("/accounts?{}", qs.finish())))
 }
 
 fn import_error_redirect(msg: &str) -> Redirect {
@@ -428,6 +443,7 @@ fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
                         option value="rogers" { "Rogers CSV" }
                         option value="cibc" { "CIBC CSV" }
                         option value="rogers_pdf" { "Rogers PDF statement" }
+                        option value="cibc_pdf" { "CIBC PDF statement" }
                     }
                     input type="file" name="file" accept=".csv,text/csv,.pdf,application/pdf" multiple required;
                     button type="submit" { "Import" }

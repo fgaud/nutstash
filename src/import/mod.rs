@@ -1,7 +1,10 @@
 pub mod cibc;
+pub mod cibc_pdf;
+pub(crate) mod pdf_common;
 pub mod rogers;
 pub mod rogers_pdf;
 
+pub use cibc_pdf::{import_cibc_pdf, import_cibc_pdf_bytes};
 pub use rogers_pdf::{import_rogers_pdf, import_rogers_pdf_bytes};
 
 use std::path::Path;
@@ -73,6 +76,7 @@ pub enum ImportKind {
     RogersCsv,
     CibcCsv,
     RogersPdf,
+    CibcPdf,
 }
 
 impl ImportKind {
@@ -82,6 +86,7 @@ impl ImportKind {
             ImportKind::RogersCsv => "rogers",
             ImportKind::CibcCsv => "cibc",
             ImportKind::RogersPdf => "rogers_pdf",
+            ImportKind::CibcPdf => "cibc_pdf",
         }
     }
 }
@@ -93,6 +98,7 @@ impl FromStr for ImportKind {
             "rogers" => Ok(ImportKind::RogersCsv),
             "cibc" => Ok(ImportKind::CibcCsv),
             "rogers_pdf" => Ok(ImportKind::RogersPdf),
+            "cibc_pdf" => Ok(ImportKind::CibcPdf),
             _ => Err(()),
         }
     }
@@ -101,14 +107,21 @@ impl FromStr for ImportKind {
 /// Sniff `bytes` and return the importer that should handle them, or `None`
 /// if the content doesn't match any known shape. Detection rules, in order:
 ///
-/// 1. `%PDF-` magic in the first 2 KB → `RogersPdf` (covers Rogers's small
-///    Java-serialization header that precedes the real PDF).
+/// 1. `%PDF-` magic anywhere in the buffer → PDF. Then distinguish issuer
+///    by looking for `CIBC` inside a PDF info-dictionary entry
+///    (`/Author (CIBC…)`, `/Producer (CIBC…)`, etc.) rather than anywhere
+///    in the raw bytes — a Rogers statement whose content stream happens
+///    to mention `CIBC` (merchant name on a bill payment, legal text)
+///    must still route to the Rogers importer.
 /// 2. First non-empty line starts with `Date,Posted Date` → Rogers CSV.
 /// 3. First non-empty line starts with `YYYY-MM-DD,` → CIBC CSV (headerless,
 ///    first column is always an ISO date).
 pub fn detect_source(bytes: &[u8]) -> Option<ImportKind> {
     let head = &bytes[..bytes.len().min(2048)];
     if head.windows(5).any(|w| w == b"%PDF-") {
+        if has_cibc_info_dict_marker(bytes) {
+            return Some(ImportKind::CibcPdf);
+        }
         return Some(ImportKind::RogersPdf);
     }
 
@@ -122,6 +135,48 @@ pub fn detect_source(bytes: &[u8]) -> Option<ImportKind> {
         return Some(ImportKind::CibcCsv);
     }
     None
+}
+
+/// True when `bytes` contains a PDF info-dictionary entry whose value begins
+/// with `CIBC`. Looks for `/<Key> (CIBC` where `<Key>` is any info-dict key
+/// (`Author`, `Producer`, `Creator`, `Title`, …) — CIBC populates these
+/// with strings like `(CIBC)` or `(CIBC Print Composer vX)`.
+///
+/// Scanning only inside the `/Key (value)` shape avoids false positives
+/// from a Rogers statement that happens to render the string `CIBC` as
+/// visible text (merchant name on a bill payment, legal references,
+/// etc.) — visible text lives in content streams, not info-dict values.
+fn has_cibc_info_dict_marker(bytes: &[u8]) -> bool {
+    // Walk every `/` in the buffer and check whether it introduces a
+    // `/Name (CIBC…` pair. Keeping it byte-level avoids the cost of a full
+    // PDF parse for what is just a fingerprint check.
+    for (i, _) in bytes.iter().enumerate().filter(|(_, b)| **b == b'/') {
+        let tail = &bytes[i + 1..];
+        // The name token runs to the next non-name byte. PDF names allow
+        // letters, digits, and a few punctuation marks; we only care about
+        // ASCII letters here since info-dict keys are short identifiers.
+        let name_end = tail
+            .iter()
+            .position(|b| !b.is_ascii_alphabetic())
+            .unwrap_or(tail.len());
+        if name_end == 0 {
+            continue;
+        }
+        let after_name = &tail[name_end..];
+        // Skip whitespace between the name and the opening `(`.
+        let paren_offset = after_name
+            .iter()
+            .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+        let Some(off) = paren_offset else { continue };
+        if after_name.get(off) != Some(&b'(') {
+            continue;
+        }
+        let value_start = &after_name[off + 1..];
+        if value_start.starts_with(b"CIBC") {
+            return true;
+        }
+    }
+    false
 }
 
 /// True when `line` starts with `YYYY-MM-DD,` — the shape of every CIBC row.
@@ -158,6 +213,7 @@ pub async fn import_bytes_as(
         ImportKind::RogersPdf => {
             import_rogers_pdf_bytes(pool, account_id, bytes, source_name).await
         }
+        ImportKind::CibcPdf => import_cibc_pdf_bytes(pool, account_id, bytes, source_name).await,
     }
 }
 
@@ -239,19 +295,21 @@ pub async fn import_rogers_bytes(
         &pending,
     )
     .await?;
-    delete_matching_pdf_rows(&mut tx, account_id, &pending).await?;
+    delete_matching_pdf_rows(&mut tx, account_id, "rogers_pdf", &pending).await?;
     tx.commit().await.map_err(StorageError::from)?;
     Ok(summary)
 }
 
-/// Delete any prior `rogers_pdf` row for this account whose
+/// Delete any prior PDF-sourced row for this account whose
 /// `(posted_date, amount)` matches one of the just-inserted CSV rows. The
 /// CSV rows themselves survive because their `import_id` points at a
-/// `rogers_csv` imports row, not a `rogers_pdf` one. No-op when `rows` is
-/// empty or no PDF row happens to match.
+/// CSV imports row, not the PDF one. No-op when `rows` is empty or no PDF
+/// row happens to match. `pdf_source_kind` lets each issuer target its own
+/// PDF importer (`rogers_pdf`, `cibc_pdf`, …).
 async fn delete_matching_pdf_rows(
     conn: &mut SqliteConnection,
     account_id: AccountId,
+    pdf_source_kind: &str,
     rows: &[PendingInsert],
 ) -> Result<(), ImportError> {
     for r in rows {
@@ -261,12 +319,13 @@ async fn delete_matching_pdf_rows(
                AND substr(posted_at, 1, 10) = ?2
                AND amount = ?3
                AND import_id IN (
-                   SELECT id FROM imports WHERE source_kind = 'rogers_pdf'
+                   SELECT id FROM imports WHERE source_kind = ?4
                )",
         )
         .bind(account_id.0)
         .bind(&r.posted_at_rfc3339[..10])
         .bind(r.amount.to_string())
+        .bind(pdf_source_kind)
         .execute(&mut *conn)
         .await
         .map_err(StorageError::from)?;
@@ -277,6 +336,11 @@ async fn delete_matching_pdf_rows(
 /// Parse a CIBC CSV from an in-memory byte slice (uploads, tests) and
 /// import it. `source_name` is recorded in `imports.file_path` as a label —
 /// typically the uploaded filename.
+///
+/// Mirrors `import_rogers_bytes`: after inserting the CSV rows, any prior
+/// `cibc_pdf` row for this account with the same `(posted_date, amount)`
+/// is deleted so the richer CSV row replaces the PDF one rather than
+/// duplicating it.
 pub async fn import_cibc_bytes(
     pool: &SqlitePool,
     account_id: AccountId,
@@ -285,36 +349,19 @@ pub async fn import_cibc_bytes(
 ) -> Result<ImportSummary, ImportError> {
     let rows = cibc::parse_csv(bytes)?;
     let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
-    run_import(
-        pool,
-        account_id,
-        "cibc_csv",
-        source_name,
-        Some(&file_sha256_hex(bytes)),
-        &pending,
-    )
-    .await
-}
+    let file_sha256 = file_sha256_hex(bytes);
 
-/// Open a transaction, dispatch to `import_pending_into`, commit on success.
-async fn run_import(
-    pool: &SqlitePool,
-    account_id: AccountId,
-    source_kind: &str,
-    file_path: Option<&str>,
-    file_sha256: Option<&str>,
-    rows: &[PendingInsert],
-) -> Result<ImportSummary, ImportError> {
     let mut tx = pool.begin().await.map_err(StorageError::from)?;
     let (summary, _import_id) = import_pending_into(
         &mut tx,
         account_id,
-        source_kind,
-        file_path,
-        file_sha256,
-        rows,
+        "cibc_csv",
+        source_name,
+        Some(&file_sha256),
+        &pending,
     )
     .await?;
+    delete_matching_pdf_rows(&mut tx, account_id, "cibc_pdf", &pending).await?;
     tx.commit().await.map_err(StorageError::from)?;
     Ok(summary)
 }
@@ -479,6 +526,33 @@ mod tests {
         // Rogers prepends a small Java-serialization header before %PDF-.
         let mut bytes = b"\xac\xed\x00\x05t\x00\x0fRogers.Statement".to_vec();
         bytes.extend_from_slice(b"%PDF-1.7\nrest");
+        assert_eq!(detect_source(&bytes), Some(ImportKind::RogersPdf));
+    }
+
+    #[test]
+    fn detect_source_picks_cibc_pdf_when_info_dict_marker_is_present() {
+        // CIBC PDFs populate the info dict with `/Author (CIBC)`-style
+        // entries. Anywhere in the file, as long as it's the `/Key (value)`
+        // shape, counts.
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        bytes.extend_from_slice(b"<< /Author (CIBC) /Title (Statement) >>\n");
+        assert_eq!(detect_source(&bytes), Some(ImportKind::CibcPdf));
+
+        // `/Producer (CIBC Print Composer v3)` shape from older vintages.
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        bytes.extend_from_slice(b"/Producer (CIBC Print Composer v3)\n");
+        assert_eq!(detect_source(&bytes), Some(ImportKind::CibcPdf));
+    }
+
+    #[test]
+    fn detect_source_ignores_cibc_inside_content_stream() {
+        // A Rogers statement whose page text happens to contain the word
+        // `CIBC` (merchant name on a bill payment, legalese, etc.) must
+        // still route to the Rogers importer — the fingerprint is the
+        // info-dict entry shape, not any occurrence of the string.
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        bytes.extend_from_slice(b"/Author (Rogers Bank)\n");
+        bytes.extend_from_slice(b"BT /F1 10 Tf (Payment to CIBC CREDIT CARD) Tj ET\n");
         assert_eq!(detect_source(&bytes), Some(ImportKind::RogersPdf));
     }
 
@@ -968,6 +1042,71 @@ mod tests {
             .unwrap();
         assert_eq!(imports.0, 0);
         assert_eq!(txns.0, 0);
+    }
+
+    /// CIBC analogue of `seed_pdf_row`: plant a row tied to a `cibc_pdf`
+    /// imports row so the CSV-after-PDF replace tests can tell which rows
+    /// survive.
+    async fn seed_cibc_pdf_row(pool: &SqlitePool, acct: AccountId, posted: &str, amount: &str) {
+        let import_id: i64 = sqlx::query(
+            "INSERT INTO imports (account_id, source_kind, file_path, row_count, status)
+             VALUES (?, 'cibc_pdf', 'synth.pdf', 1, 'completed') RETURNING id",
+        )
+        .bind(acct.0)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .get(0);
+        sqlx::query(
+            "INSERT INTO transactions
+               (account_id, posted_at, amount, currency,
+                description_raw, memo, import_id, source_row_hash)
+             VALUES (?, ?, ?, 'CAD', 'SEED-PDF', '', ?, ?)",
+        )
+        .bind(acct.0)
+        .bind(format!("{posted}T00:00:00Z"))
+        .bind(amount)
+        .bind(import_id)
+        .bind(format!("cibc-pdf-seed-{posted}-{amount}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cibc_csv_replaces_matching_prior_pdf_rows_but_keeps_the_rest() {
+        // Mirror of `csv_replaces_matching_prior_pdf_rows_but_keeps_the_rest`
+        // for CIBC. The CIBC fixture posts rows on 2026-03-{05,10,14,15} with
+        // amounts {-5.00, -500.00, 100.00, 12.34}. Seed PDF rows that match
+        // two of those — they should be deleted; other PDF rows survive.
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_cibc_account(&pool, "CAD").await;
+
+        seed_cibc_pdf_row(&pool, acct, "2026-03-05", "-5.00").await;
+        seed_cibc_pdf_row(&pool, acct, "2026-03-10", "-500.00").await;
+        seed_cibc_pdf_row(&pool, acct, "2026-03-12", "99.99").await;
+        seed_cibc_pdf_row(&pool, acct, "2026-02-10", "1.23").await;
+
+        let csv = write_temp_csv(CIBC_FIXTURE);
+        import_cibc_csv(&pool, acct, csv.path()).await.unwrap();
+
+        let surviving: Vec<(String, String)> = sqlx::query_as(
+            "SELECT substr(posted_at,1,10), CAST(amount AS TEXT)
+             FROM transactions
+             ORDER BY posted_at, amount",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let expected = vec![
+            ("2026-02-10".to_string(), "1.23".to_string()), // PDF kept (before CSV)
+            ("2026-03-05".to_string(), "-5".to_string()),   // CSV (replaced PDF)
+            ("2026-03-10".to_string(), "-500".to_string()), // CSV (replaced PDF)
+            ("2026-03-12".to_string(), "99.99".to_string()), // PDF kept (PDF-only day)
+            ("2026-03-14".to_string(), "100".to_string()),  // CSV
+            ("2026-03-15".to_string(), "12.34".to_string()), // CSV
+        ];
+        assert_eq!(surviving, expected);
     }
 
     #[tokio::test]

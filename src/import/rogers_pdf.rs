@@ -24,14 +24,16 @@ use std::path::Path;
 
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
-use sqlx::sqlite::SqliteConnection;
-use sqlx::{Row, SqlitePool};
+use sqlx::SqlitePool;
 use time::macros::format_description;
-use time::{Date, Month};
+use time::Date;
 
+use super::pdf_common::{
+    csv_date_range, is_in_range, parse_amount_pdf, parse_balance_line, reconcile_statement,
+    record_statement_metadata, resolve_date, split_body_amount, split_row_prefix, strip_pdf_prefix,
+};
 use super::{ImportError, ImportSummary, PendingInsert};
 use crate::account::AccountId;
-use crate::money::Currency;
 use crate::storage::StorageError;
 
 /// Read a Rogers Bank PDF statement at `path` and insert its rows into
@@ -79,7 +81,7 @@ async fn import_parsed_statement(
     } = parsed;
 
     let mut tx = pool.begin().await.map_err(StorageError::from)?;
-    let skip_range = csv_date_range(&mut tx, account_id).await?;
+    let skip_range = csv_date_range(&mut tx, account_id, "rogers_csv").await?;
 
     let (kept, pre_skipped): (Vec<_>, Vec<_>) = rows
         .into_iter()
@@ -117,89 +119,6 @@ async fn import_parsed_statement(
     Ok(summary)
 }
 
-async fn record_statement_metadata(
-    conn: &mut SqliteConnection,
-    import_id: i64,
-    previous_balance: Option<Decimal>,
-    new_balance: Option<Decimal>,
-    period: (Date, Date),
-) -> Result<(), ImportError> {
-    let (period_start, period_end) = period;
-    sqlx::query(
-        "UPDATE imports
-         SET previous_balance = ?,
-             new_balance      = ?,
-             period_start     = ?,
-             period_end       = ?
-         WHERE id = ?",
-    )
-    .bind(previous_balance.map(|d| d.to_string()))
-    .bind(new_balance.map(|d| d.to_string()))
-    .bind(period_start.to_string())
-    .bind(period_end.to_string())
-    .bind(import_id)
-    .execute(&mut *conn)
-    .await
-    .map_err(StorageError::from)?;
-    Ok(())
-}
-
-/// Verify `previous + sum(account rows in period) == new`. Sums **all**
-/// transactions for the account whose posted date is in `[period_start,
-/// period_end]`, regardless of which import inserted them — so a PDF whose
-/// period overlaps an existing CSV import still reconciles against the
-/// full picture.
-async fn reconcile_statement(
-    conn: &mut SqliteConnection,
-    account_id: AccountId,
-    period: (Date, Date),
-    previous_balance: Decimal,
-    new_balance: Decimal,
-) -> Result<(), ImportError> {
-    let (start, end) = period;
-    // amount is stored as NUMERIC (TEXT Decimal); sum in Rust to preserve
-    // precision across large balances rather than letting SQLite coerce.
-    // Filter on `currency = CAD` so a stray USD row in the account can't
-    // poison the statement's math (Rogers statements are CAD-only).
-    let rows = sqlx::query(
-        "SELECT CAST(amount AS TEXT) AS amount
-         FROM transactions
-         WHERE account_id = ?1
-           AND currency   = ?2
-           AND substr(posted_at, 1, 10) >= ?3
-           AND substr(posted_at, 1, 10) <= ?4",
-    )
-    .bind(account_id.0)
-    .bind(Currency::Cad.code())
-    .bind(start.to_string())
-    .bind(end.to_string())
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(StorageError::from)?;
-
-    let mut sum = Decimal::ZERO;
-    for r in rows {
-        let amount_str: String = r.get("amount");
-        let amount: Decimal = amount_str.parse().map_err(|e| {
-            ImportError::Storage(StorageError::Decode(format!(
-                "bad amount {amount_str:?}: {e}"
-            )))
-        })?;
-        sum += amount;
-    }
-
-    let expected_delta = new_balance - previous_balance;
-    if sum != expected_delta {
-        return Err(ImportError::StatementDoesNotReconcile {
-            period_start: start.to_string(),
-            period_end: end.to_string(),
-            expected_delta: expected_delta.to_string(),
-            actual_sum: sum.to_string(),
-        });
-    }
-    Ok(())
-}
-
 /// Strip the ~27-byte Java serialization header Rogers prepends and run
 /// `pdf-extract` on the rest.
 fn extract_text(bytes: &[u8]) -> Result<String, ImportError> {
@@ -208,15 +127,6 @@ fn extract_text(bytes: &[u8]) -> Result<String, ImportError> {
         row: 0,
         reason: format!("pdf text extraction failed: {e}"),
     })
-}
-
-/// Find the `%PDF-` magic and slice from there. Returns the original slice
-/// if the magic is absent — let `pdf-extract` produce the real error.
-fn strip_pdf_prefix(bytes: &[u8]) -> &[u8] {
-    match bytes.windows(5).position(|w| w == b"%PDF-") {
-        Some(i) => &bytes[i..],
-        None => bytes,
-    }
 }
 
 /// One row of a parsed PDF statement. Mirrors `rogers::RogersRow` enough to
@@ -289,8 +199,10 @@ struct ParsedStatement {
 fn parse_statement(text: &str) -> Result<ParsedStatement, ImportError> {
     let period = parse_statement_period(text)?;
     let rows = parse_statement_text(text)?;
-    let previous_balance = parse_balance_line(text, "previous balance")?;
-    let new_balance = parse_balance_line(text, "new balance")?;
+    let previous_balance = parse_balance_line(text, "previous balance")
+        .map_err(|reason| ImportError::InvalidRow { row: 0, reason })?;
+    let new_balance = parse_balance_line(text, "new balance")
+        .map_err(|reason| ImportError::InvalidRow { row: 0, reason })?;
     Ok(ParsedStatement {
         rows,
         period,
@@ -328,7 +240,7 @@ fn parse_statement_text(text: &str) -> Result<Vec<PdfRow>, ImportError> {
                     ),
                 })?;
             let (merchant, amount) =
-                split_merchant_amount(prefix.rest).ok_or_else(|| ImportError::InvalidRow {
+                split_body_amount(prefix.rest).ok_or_else(|| ImportError::InvalidRow {
                     row: line_idx + 1,
                     reason: format!("could not split merchant/amount in {line:?}"),
                 })?;
@@ -420,227 +332,13 @@ fn parse_card_number_line(line: &str) -> Option<String> {
     }
 }
 
-/// Parsed `MMM D MMM D <rest>` prefix of a transaction row.
-struct RowPrefix<'a> {
-    trans: (&'a str, u8),
-    post: (&'a str, u8),
-    rest: &'a str,
-}
-
-/// A transaction row starts with `MMM D MMM D …`. Returns `None` if it
-/// doesn't match that shape.
-fn split_row_prefix(line: &str) -> Option<RowPrefix<'_>> {
-    let mut it = line.splitn(5, ' ');
-    let m1 = it.next()?;
-    let d1 = it.next()?;
-    let m2 = it.next()?;
-    let d2 = it.next()?;
-    let rest = it.next()?;
-
-    if !is_month_abbrev(m1) || !is_month_abbrev(m2) {
-        return None;
-    }
-    let d1: u8 = d1.parse().ok()?;
-    let d2: u8 = d2.parse().ok()?;
-    Some(RowPrefix {
-        trans: (m1, d1),
-        post: (m2, d2),
-        rest,
-    })
-}
-
-/// The trailing amount is the last whitespace-separated token; the merchant
-/// is everything before it. Returns `None` if the line ends in something
-/// that doesn't parse as an amount.
-fn split_merchant_amount(rest: &str) -> Option<(&str, &str)> {
-    let (merchant, amount) = rest.trim_end().rsplit_once(char::is_whitespace)?;
-    if parse_amount_pdf(amount).is_ok() {
-        Some((merchant.trim_end(), amount))
-    } else {
-        None
-    }
-}
-
-/// Scan `text` for a line beginning with `label` (case-insensitive) and
-/// parse the trailing amount. Labels may share a prefix (`new balance` vs
-/// `new balance shown on this statement`) — require the label to be
-/// followed by whitespace and a `$` so we only match the summary line, not
-/// narrative mentions.
-///
-/// Returns `Ok(None)` when no matching summary line exists (old scan, pre-
-/// rename statement). Returns `Err` when the summary line *is* present but
-/// the value doesn't parse — swallowing that would silently disable the
-/// reconciliation check and anchor-balance logic.
-fn parse_balance_line(text: &str, label: &str) -> Result<Option<Decimal>, ImportError> {
-    let label_lower = label.to_lowercase();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let trimmed_lower = trimmed.to_lowercase();
-        let Some(rest) = trimmed_lower.strip_prefix(&label_lower) else {
-            continue;
-        };
-        // Only match when the label is followed by a dollar sign on the
-        // same line — the narrative text "New balance shown on this
-        // statement" does not include `$`.
-        let rest = rest.trim_start();
-        if !rest.starts_with('$') {
-            continue;
-        }
-        // Slice the original (case-preserved) line to hand to the parser.
-        let value = trimmed[trimmed.len() - rest.len()..].trim();
-        return parse_balance_pdf(value)
-            .map(Some)
-            .map_err(|e| ImportError::InvalidRow {
-                row: 0,
-                reason: format!("could not parse {label:?} line {value:?}: {e}"),
-            });
-    }
-    Ok(None)
-}
-
-/// Parse a Rogers balance amount: may start with `$`, may have commas, may
-/// carry a trailing `CR` suffix when the account is in credit (treat as
-/// negative). Unlike `parse_amount_pdf`, a balance of `$0.00` is valid and
-/// the `$` is mandatory by the label convention.
-fn parse_balance_pdf(s: &str) -> Result<Decimal, String> {
-    let s = s.trim();
-    let (s, credit) = match s.strip_suffix("CR").or_else(|| s.strip_suffix("cr")) {
-        Some(head) => (head.trim_end(), true),
-        None => (s, false),
-    };
-    let s = s.strip_prefix('$').unwrap_or(s).trim();
-    let cleaned: String = s.chars().filter(|c| *c != ',').collect();
-    let value: Decimal = cleaned.parse().map_err(|e| format!("not a decimal: {e}"))?;
-    Ok(if credit { -value } else { value })
-}
-
-/// Amount tokens in a Rogers PDF are bare decimals (no `$`), may use commas
-/// as thousands separators, and may be negative. A decimal point is required
-/// — Rogers always prints `100.00`, never `100` — so trailing merchant
-/// integers (e.g. store numbers) aren't mistaken for amounts.
-fn parse_amount_pdf(s: &str) -> Result<Decimal, String> {
-    let s = s.trim();
-    if s.is_empty() {
-        return Err("empty amount".into());
-    }
-    if !s.contains('.') {
-        return Err("amount must contain a decimal point".into());
-    }
-    let cleaned: String = s.chars().filter(|c| *c != ',').collect();
-    cleaned
-        .parse::<Decimal>()
-        .map_err(|e| format!("not a decimal: {e}"))
-}
-
-/// Pick the year for a `MMM D` date so the result falls inside (or just
-/// adjacent to) the statement period. Months earlier than the period start
-/// use the start year unless the period crosses a year boundary, in which
-/// case December rows take the earlier year and January rows the later.
-fn resolve_date(month_abbrev: &str, day: u8, period: (Date, Date)) -> Result<Date, String> {
-    let month = month_from_abbrev(month_abbrev)
-        .ok_or_else(|| format!("unknown month abbrev {month_abbrev:?}"))?;
-
-    // Candidates: year of the period start, year of the period end (may be
-    // the same). Pick the one whose resulting date is inside `[start, end]`;
-    // fall back to whichever is closest to the period.
-    let (start, end) = period;
-    let candidates = [start.year(), end.year()];
-    let mut best: Option<(Date, i64)> = None;
-    for y in candidates {
-        if let Ok(d) = Date::from_calendar_date(y, month, day) {
-            let dist = if d < start {
-                (start - d).whole_days().abs()
-            } else if d > end {
-                (d - end).whole_days().abs()
-            } else {
-                0
-            };
-            best = match best {
-                None => Some((d, dist)),
-                Some((_, prev)) if dist < prev => Some((d, dist)),
-                other => other,
-            };
-        }
-    }
-    best.map(|(d, _)| d)
-        .ok_or_else(|| format!("no valid date for {month_abbrev} {day} in period {start}..{end}"))
-}
-
-fn month_from_abbrev(s: &str) -> Option<Month> {
-    Some(match s {
-        "Jan" => Month::January,
-        "Feb" => Month::February,
-        "Mar" => Month::March,
-        "Apr" => Month::April,
-        "May" => Month::May,
-        "Jun" => Month::June,
-        "Jul" => Month::July,
-        "Aug" => Month::August,
-        "Sep" => Month::September,
-        "Oct" => Month::October,
-        "Nov" => Month::November,
-        "Dec" => Month::December,
-        _ => return None,
-    })
-}
-
-fn is_month_abbrev(s: &str) -> bool {
-    month_from_abbrev(s).is_some()
-}
-
-/// Fetch the `[min, max]` `posted_at` date range of all `rogers_csv`
-/// imports for this account. `None` if there are none.
-async fn csv_date_range(
-    conn: &mut SqliteConnection,
-    account_id: AccountId,
-) -> Result<Option<(Date, Date)>, ImportError> {
-    let row = sqlx::query(
-        "SELECT MIN(posted_at) AS min_pa, MAX(posted_at) AS max_pa
-         FROM transactions
-         WHERE account_id = ?1
-           AND import_id IN (SELECT id FROM imports WHERE source_kind = 'rogers_csv')",
-    )
-    .bind(account_id.0)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(StorageError::from)?;
-
-    let min_s: Option<String> = row.get("min_pa");
-    let max_s: Option<String> = row.get("max_pa");
-    match (min_s, max_s) {
-        (Some(min_s), Some(max_s)) => {
-            let min = parse_date_prefix(&min_s)?;
-            let max = parse_date_prefix(&max_s)?;
-            Ok(Some((min, max)))
-        }
-        _ => Ok(None),
-    }
-}
-
-/// `posted_at` is stored as RFC3339 (`YYYY-MM-DDTHH:MM:SSZ`). Take just the
-/// date portion — this module only compares dates.
-fn parse_date_prefix(s: &str) -> Result<Date, ImportError> {
-    let fmt = format_description!("[year]-[month]-[day]");
-    let head = s.get(..10).unwrap_or(s);
-    Date::parse(head, fmt).map_err(|e| {
-        ImportError::Storage(StorageError::Decode(format!(
-            "bad date prefix {head:?}: {e}"
-        )))
-    })
-}
-
-fn is_in_range(d: Date, range: Option<(Date, Date)>) -> bool {
-    match range {
-        Some((min, max)) => d >= min && d <= max,
-        None => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::open_in_memory;
+    use sqlx::Row as _;
     use time::macros::date;
+    use time::Month;
 
     // Synthesized text that matches the shape `pdf-extract` emits for a real
     // statement. Two card groups, one crossing the Feb→Mar boundary, one
@@ -678,19 +376,6 @@ Feb 12 Feb 13 TEST NEWSPAPER NEW YORK NY 2.10
 ";
 
     #[test]
-    fn strip_pdf_prefix_handles_java_header_and_clean_pdf() {
-        let garbage = b"\xac\xed\x00\x05xx junk";
-        let pdf = b"%PDF-1.7\nhello";
-        let mut combined = Vec::new();
-        combined.extend_from_slice(garbage);
-        combined.extend_from_slice(pdf);
-        assert_eq!(strip_pdf_prefix(&combined), pdf);
-        assert_eq!(strip_pdf_prefix(pdf), pdf);
-        // No magic: returned unchanged so pdf-extract can produce the error.
-        assert_eq!(strip_pdf_prefix(b"no magic here"), b"no magic here");
-    }
-
-    #[test]
     fn parse_statement_period_reads_header_line() {
         let (start, end) = parse_statement_period(SYNTH_TEXT).unwrap();
         assert_eq!(start, date!(2026 - 02 - 09));
@@ -701,53 +386,6 @@ Feb 12 Feb 13 TEST NEWSPAPER NEW YORK NY 2.10
     fn parse_statement_period_missing_is_invalid_row() {
         let err = parse_statement_period("no header here").unwrap_err();
         assert!(matches!(err, ImportError::InvalidRow { .. }));
-    }
-
-    #[test]
-    fn resolve_date_picks_period_year_for_in_range_month() {
-        let period = (date!(2026 - 02 - 09), date!(2026 - 03 - 08));
-        assert_eq!(
-            resolve_date("Feb", 15, period).unwrap(),
-            date!(2026 - 02 - 15)
-        );
-        assert_eq!(
-            resolve_date("Mar", 2, period).unwrap(),
-            date!(2026 - 03 - 02)
-        );
-    }
-
-    #[test]
-    fn resolve_date_handles_dec_to_jan_rollover() {
-        // Statement period Dec 9, 2024 - Jan 8, 2025. A `Dec` row belongs to
-        // 2024, a `Jan` row to 2025.
-        let period = (date!(2024 - 12 - 09), date!(2025 - 01 - 08));
-        assert_eq!(
-            resolve_date("Dec", 20, period).unwrap(),
-            date!(2024 - 12 - 20)
-        );
-        assert_eq!(
-            resolve_date("Jan", 3, period).unwrap(),
-            date!(2025 - 01 - 03)
-        );
-    }
-
-    #[test]
-    fn parse_amount_pdf_accepts_commas_and_sign() {
-        assert_eq!(parse_amount_pdf("14.21").unwrap(), Decimal::new(1421, 2));
-        assert_eq!(
-            parse_amount_pdf("-1,034.29").unwrap(),
-            Decimal::new(-103429, 2)
-        );
-        assert_eq!(
-            parse_amount_pdf("1,701.64").unwrap(),
-            Decimal::new(170164, 2)
-        );
-        assert!(parse_amount_pdf("").is_err());
-        assert!(parse_amount_pdf("abc").is_err());
-        // Bare integers are rejected so trailing merchant numerics (store
-        // ids, phone numbers) can't be stolen as the amount.
-        assert!(parse_amount_pdf("123").is_err());
-        assert!(parse_amount_pdf("-5").is_err());
     }
 
     #[test]
@@ -858,20 +496,6 @@ Feb 9 Feb 10 TEST CAFE VANCOUVER BC 14.21
         );
     }
 
-    #[test]
-    fn split_merchant_amount_peels_last_numeric_token() {
-        assert_eq!(
-            split_merchant_amount("TEST CAFE VANCOUVER BC 14.21"),
-            Some(("TEST CAFE VANCOUVER BC", "14.21"))
-        );
-        assert_eq!(
-            split_merchant_amount("AUTO PAYMENT-THANK-YOU -1,000.00"),
-            Some(("AUTO PAYMENT-THANK-YOU", "-1,000.00"))
-        );
-        // Trailing non-numeric fails.
-        assert_eq!(split_merchant_amount("FOO BAR"), None);
-    }
-
     // ---- End-to-end dedup against an existing CSV import ------------------
 
     async fn make_account(pool: &SqlitePool) -> AccountId {
@@ -941,7 +565,7 @@ Feb 9 Feb 10 TEST CAFE VANCOUVER BC 14.21
         // the bytes function uses, minus the pdf-extract call.
         let rows = parse_statement_text(SYNTH_TEXT).unwrap();
         let mut tx = pool.begin().await.unwrap();
-        let range = csv_date_range(&mut tx, acct).await.unwrap();
+        let range = csv_date_range(&mut tx, acct, "rogers_csv").await.unwrap();
         tx.commit().await.unwrap();
         assert_eq!(range, Some((date!(2026 - 03 - 01), date!(2026 - 03 - 08))));
 
@@ -1008,7 +632,7 @@ Feb 9 Feb 10 TEST CAFE VANCOUVER BC 14.21
 
         let rows = parse_statement_text(SYNTH_TEXT).unwrap();
         let mut tx = pool.begin().await.unwrap();
-        let range = csv_date_range(&mut tx, acct).await.unwrap();
+        let range = csv_date_range(&mut tx, acct, "rogers_csv").await.unwrap();
         tx.commit().await.unwrap();
         assert_eq!(range, None);
 
@@ -1045,40 +669,15 @@ Feb 9 Feb 10 TEST CAFE VANCOUVER BC 14.21
     }
 
     #[test]
-    fn parse_balance_pdf_handles_dollar_commas_and_cr() {
-        assert_eq!(
-            parse_balance_pdf("$1,234.56").unwrap(),
-            Decimal::new(123456, 2)
-        );
-        assert_eq!(parse_balance_pdf("$0.00").unwrap(), Decimal::ZERO);
-        assert_eq!(
-            parse_balance_pdf("$12.34 CR").unwrap(),
-            Decimal::new(-1234, 2)
-        );
-        assert!(parse_balance_pdf("").is_err());
-        assert!(parse_balance_pdf("abc").is_err());
-    }
-
-    #[test]
-    fn parse_balance_line_ignores_narrative_mentions() {
-        // Rogers often prints lines like "New balance shown on this statement
-        // is due on ..." — those must not be mistaken for the summary line.
-        let text = "\
-New balance shown on this statement is due on Apr 1
-New Balance $42.00
-";
-        assert_eq!(
-            parse_balance_line(text, "new balance").unwrap(),
-            Some(Decimal::new(4200, 2))
-        );
-    }
-
-    #[test]
-    fn parse_balance_line_surfaces_parse_errors() {
+    fn parse_statement_surfaces_balance_parse_errors_as_invalid_row() {
         // A summary line is present but the amount is garbage — better to
         // fail the import than silently skip the reconciliation check.
-        let text = "New Balance $not-a-number\n";
-        let err = parse_balance_line(text, "new balance").unwrap_err();
+        let text = "\
+Statement Period Feb 9, 2026 - Mar 8, 2026
+Previous balance $100.00
+New Balance $not-a-number
+";
+        let err = parse_statement(text).unwrap_err();
         match err {
             ImportError::InvalidRow { reason, .. } => {
                 assert!(reason.contains("new balance"), "got {reason}");

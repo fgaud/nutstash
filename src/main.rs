@@ -8,7 +8,8 @@ use clap::{Parser, Subcommand};
 use nutstash::account::AccountId;
 use nutstash::http::{router, AppState};
 use nutstash::import::{
-    detect_source, import_bytes_as, import_cibc_csv, import_rogers_csv, import_rogers_pdf,
+    detect_source, import_bytes_as, import_cibc_csv, import_cibc_pdf, import_rogers_csv,
+    import_rogers_pdf,
 };
 use sqlx::SqlitePool;
 use tower_http::trace::TraceLayer;
@@ -75,6 +76,14 @@ enum ImportSource {
     },
     /// Import a Rogers Bank credit-card PDF statement.
     RogersPdf {
+        /// Target account id. Must be an existing CAD account.
+        #[arg(long)]
+        account_id: i64,
+        /// Path to the PDF file.
+        file: PathBuf,
+    },
+    /// Import a CIBC credit-card PDF statement.
+    CibcPdf {
         /// Target account id. Must be an existing CAD account.
         #[arg(long)]
         account_id: i64,
@@ -227,6 +236,18 @@ async fn run(cmd: Command, pool: &SqlitePool, out: &mut dyn Write) -> anyhow::Re
             writeln!(
                 out,
                 "rogers_pdf: total={} inserted={} skipped_duplicates={}",
+                summary.total, summary.inserted, summary.skipped_duplicates
+            )?;
+        }
+        Command::Import {
+            source: ImportSource::CibcPdf { account_id, file },
+        } => {
+            let summary = import_cibc_pdf(pool, AccountId(account_id), &file)
+                .await
+                .with_context(|| format!("import cibc pdf {}", file.display()))?;
+            writeln!(
+                out,
+                "cibc_pdf: total={} inserted={} skipped_duplicates={}",
                 summary.total, summary.inserted, summary.skipped_duplicates
             )?;
         }
