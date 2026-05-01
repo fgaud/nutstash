@@ -1,0 +1,5 @@
+"transaction_date","post_date","type","details","amount","currency"
+"2026-03-15","2026-03-16","Purchase","TEST CAFE","12.34","CAD"
+"2026-03-14","2026-03-15","Purchase","TEST GROCER","100.00","CAD"
+"2026-03-10","2026-03-10","Payment","From chequing account","-500.00","CAD"
+"2026-03-05","2026-03-06","Refund settled","TEST REFUND","-5.00","CAD"

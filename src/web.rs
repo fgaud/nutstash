@@ -442,6 +442,7 @@ fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
                         option value="auto" selected { "Auto-detect" }
                         option value="rogers" { "Rogers CSV" }
                         option value="cibc" { "CIBC CSV" }
+                        option value="wealthsimple" { "Wealthsimple CSV" }
                         option value="rogers_pdf" { "Rogers PDF statement" }
                         option value="cibc_pdf" { "CIBC PDF statement" }
                     }

@@ -3,6 +3,7 @@ pub mod cibc_pdf;
 pub(crate) mod pdf_common;
 pub mod rogers;
 pub mod rogers_pdf;
+pub mod wealthsimple;
 
 pub use cibc_pdf::{import_cibc_pdf, import_cibc_pdf_bytes};
 pub use rogers_pdf::{import_rogers_pdf, import_rogers_pdf_bytes};
@@ -77,6 +78,7 @@ pub enum ImportKind {
     CibcCsv,
     RogersPdf,
     CibcPdf,
+    WealthsimpleCsv,
 }
 
 impl ImportKind {
@@ -87,6 +89,7 @@ impl ImportKind {
             ImportKind::CibcCsv => "cibc",
             ImportKind::RogersPdf => "rogers_pdf",
             ImportKind::CibcPdf => "cibc_pdf",
+            ImportKind::WealthsimpleCsv => "wealthsimple",
         }
     }
 }
@@ -99,6 +102,7 @@ impl FromStr for ImportKind {
             "cibc" => Ok(ImportKind::CibcCsv),
             "rogers_pdf" => Ok(ImportKind::RogersPdf),
             "cibc_pdf" => Ok(ImportKind::CibcPdf),
+            "wealthsimple" => Ok(ImportKind::WealthsimpleCsv),
             _ => Err(()),
         }
     }
@@ -114,7 +118,10 @@ impl FromStr for ImportKind {
 ///    to mention `CIBC` (merchant name on a bill payment, legal text)
 ///    must still route to the Rogers importer.
 /// 2. First non-empty line starts with `Date,Posted Date` → Rogers CSV.
-/// 3. First non-empty line starts with `YYYY-MM-DD,` → CIBC CSV (headerless,
+/// 3. First non-empty line starts with `"transaction_date","post_date"` →
+///    Wealthsimple CSV (the quoted header is distinctive enough that no
+///    other issuer collides).
+/// 4. First non-empty line starts with `YYYY-MM-DD,` → CIBC CSV (headerless,
 ///    first column is always an ISO date).
 pub fn detect_source(bytes: &[u8]) -> Option<ImportKind> {
     let head = &bytes[..bytes.len().min(2048)];
@@ -130,6 +137,9 @@ pub fn detect_source(bytes: &[u8]) -> Option<ImportKind> {
 
     if first_line.starts_with("Date,Posted Date") {
         return Some(ImportKind::RogersCsv);
+    }
+    if first_line.starts_with("\"transaction_date\",\"post_date\"") {
+        return Some(ImportKind::WealthsimpleCsv);
     }
     if looks_like_iso_date_prefixed_csv(first_line) {
         return Some(ImportKind::CibcCsv);
@@ -214,6 +224,9 @@ pub async fn import_bytes_as(
             import_rogers_pdf_bytes(pool, account_id, bytes, source_name).await
         }
         ImportKind::CibcPdf => import_cibc_pdf_bytes(pool, account_id, bytes, source_name).await,
+        ImportKind::WealthsimpleCsv => {
+            import_wealthsimple_bytes(pool, account_id, bytes, source_name).await
+        }
     }
 }
 
@@ -245,6 +258,45 @@ pub async fn import_rogers_csv(
 ) -> Result<ImportSummary, ImportError> {
     let bytes = std::fs::read(path)?;
     import_rogers_bytes(pool, account_id, &bytes, Some(&path.display().to_string())).await
+}
+
+/// Read a Wealthsimple credit-card CSV at `path` and insert its rows into
+/// `account_id`, skipping rows that are already present.
+pub async fn import_wealthsimple_csv(
+    pool: &SqlitePool,
+    account_id: AccountId,
+    path: &Path,
+) -> Result<ImportSummary, ImportError> {
+    let bytes = std::fs::read(path)?;
+    import_wealthsimple_bytes(pool, account_id, &bytes, Some(&path.display().to_string())).await
+}
+
+/// Parse a Wealthsimple CSV from an in-memory byte slice and import it.
+/// There is no PDF companion importer for Wealthsimple (no statement PDF
+/// parser yet), so this is a straight CSV-only insert with no PDF-overlap
+/// replace step to worry about.
+pub async fn import_wealthsimple_bytes(
+    pool: &SqlitePool,
+    account_id: AccountId,
+    bytes: &[u8],
+    source_name: Option<&str>,
+) -> Result<ImportSummary, ImportError> {
+    let rows = wealthsimple::parse_csv(bytes)?;
+    let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
+    let file_sha256 = file_sha256_hex(bytes);
+
+    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    let (summary, _import_id) = import_pending_into(
+        &mut tx,
+        account_id,
+        "wealthsimple_csv",
+        source_name,
+        Some(&file_sha256),
+        &pending,
+    )
+    .await?;
+    tx.commit().await.map_err(StorageError::from)?;
+    Ok(summary)
 }
 
 /// Read a CIBC credit-card CSV at `path` and insert its rows into
@@ -515,6 +567,7 @@ mod tests {
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/rogers_sample.csv");
     const CIBC_FIXTURE: &str = include_str!("../../tests/fixtures/cibc_sample.csv");
+    const WEALTHSIMPLE_FIXTURE: &str = include_str!("../../tests/fixtures/wealthsimple_sample.csv");
 
     #[test]
     fn detect_source_picks_rogers_pdf_on_pdf_magic() {
@@ -561,6 +614,14 @@ mod tests {
         assert_eq!(
             detect_source(FIXTURE.as_bytes()),
             Some(ImportKind::RogersCsv)
+        );
+    }
+
+    #[test]
+    fn detect_source_picks_wealthsimple_csv_from_quoted_header() {
+        assert_eq!(
+            detect_source(WEALTHSIMPLE_FIXTURE.as_bytes()),
+            Some(ImportKind::WealthsimpleCsv)
         );
     }
 
@@ -1107,6 +1168,66 @@ mod tests {
             ("2026-03-15".to_string(), "12.34".to_string()), // CSV
         ];
         assert_eq!(surviving, expected);
+    }
+
+    async fn make_wealthsimple_account(pool: &SqlitePool, currency: &str) -> AccountId {
+        make_account(pool, "Wealthsimple Card", "Wealthsimple", currency).await
+    }
+
+    #[tokio::test]
+    async fn wealthsimple_imports_rows_and_records_source_kind() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_wealthsimple_account(&pool, "CAD").await;
+        let csv = write_temp_csv(WEALTHSIMPLE_FIXTURE);
+        let summary = import_wealthsimple_csv(&pool, acct, csv.path())
+            .await
+            .unwrap();
+        assert_eq!(summary.total, 4);
+        assert_eq!(summary.inserted, 4);
+        assert_eq!(summary.skipped_duplicates, 0);
+
+        let source_kind: (String,) =
+            sqlx::query_as("SELECT source_kind FROM imports WHERE account_id = ?")
+                .bind(acct.0)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(source_kind.0, "wealthsimple_csv");
+
+        // Description goes into both description_raw and merchant (the
+        // `details` field is the only merchant-ish column the export
+        // provides).
+        let row: (String, Option<String>, String) = sqlx::query_as(
+            "SELECT description_raw, merchant, memo
+             FROM transactions
+             WHERE account_id = ?
+             ORDER BY posted_at DESC
+             LIMIT 1",
+        )
+        .bind(acct.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "TEST CAFE");
+        assert_eq!(row.1.as_deref(), Some("TEST CAFE"));
+        assert_eq!(row.2, "Purchase");
+    }
+
+    #[tokio::test]
+    async fn wealthsimple_reimport_same_file_is_rejected() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_wealthsimple_account(&pool, "CAD").await;
+        let csv = write_temp_csv(WEALTHSIMPLE_FIXTURE);
+        import_wealthsimple_csv(&pool, acct, csv.path())
+            .await
+            .unwrap();
+        let err = import_wealthsimple_csv(&pool, acct, csv.path())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ImportError::FileAlreadyImported { .. }),
+            "got {err:?}"
+        );
     }
 
     #[tokio::test]
