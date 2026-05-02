@@ -8,7 +8,7 @@ pub mod storage;
 pub mod transaction;
 pub mod web;
 
-pub use account::{Account, AccountId, AccountKind};
+pub use account::{Account, AccountId, AccountKind, Institution};
 pub use category::{Category, CategoryId, CategoryKind};
 pub use money::{Currency, Money};
 pub use transaction::{Transaction, TransactionId};

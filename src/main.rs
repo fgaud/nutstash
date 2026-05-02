@@ -389,7 +389,7 @@ mod tests {
         // `import auto` should sniff the file and print the resolved
         // importer name in the summary line.
         let pool = open_in_memory().await.unwrap();
-        let acct = seed_account(&pool, "Rogers WE", "Rogers Bank", "CAD").await;
+        let acct = seed_account(&pool, "Rogers WE", "Rogers", "CAD").await;
         let file = fixture_path("rogers_sample.csv");
 
         let mut out = Vec::<u8>::new();
@@ -402,7 +402,7 @@ mod tests {
     #[tokio::test]
     async fn import_rogers_prints_summary_then_rejects_reimport() {
         let pool = open_in_memory().await.unwrap();
-        let acct = seed_account(&pool, "Rogers WE", "Rogers Bank", "CAD").await;
+        let acct = seed_account(&pool, "Rogers WE", "Rogers", "CAD").await;
         let file = fixture_path("rogers_sample.csv");
 
         let mut out = Vec::<u8>::new();
@@ -432,7 +432,7 @@ mod tests {
         let db_path = tmp.path().join("nutstash.db");
         {
             let pool = nutstash::storage::open(&db_path).await.unwrap();
-            seed_account(&pool, "A", "B", "CAD").await;
+            seed_account(&pool, "A", "Rogers", "CAD").await;
             pool.close().await;
         }
         let mut out = Vec::<u8>::new();
@@ -450,7 +450,7 @@ mod tests {
         let db_path = tmp.path().join("nutstash.db");
         {
             let pool = nutstash::storage::open(&db_path).await.unwrap();
-            let acct = seed_account(&pool, "Rogers WE", "Rogers Bank", "CAD").await;
+            let acct = seed_account(&pool, "Rogers WE", "Rogers", "CAD").await;
             run(
                 rogers_cmd(acct, fixture_path("rogers_sample.csv")),
                 &pool,

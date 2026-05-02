@@ -95,6 +95,18 @@ impl ImportKind {
             ImportKind::WiseCsv => "wise",
         }
     }
+
+    /// Human-readable label for UI dropdowns.
+    pub fn label(self) -> &'static str {
+        match self {
+            ImportKind::RogersCsv => "Rogers CSV",
+            ImportKind::CibcCsv => "CIBC CSV",
+            ImportKind::RogersPdf => "Rogers PDF statement",
+            ImportKind::CibcPdf => "CIBC PDF statement",
+            ImportKind::WealthsimpleCsv => "Wealthsimple CSV",
+            ImportKind::WiseCsv => "Wise CSV",
+        }
+    }
 }
 
 impl FromStr for ImportKind {
@@ -720,7 +732,7 @@ mod tests {
     }
 
     async fn make_rogers_account(pool: &SqlitePool, currency: &str) -> AccountId {
-        make_account(pool, "Rogers WE", "Rogers Bank", currency).await
+        make_account(pool, "Rogers WE", "Rogers", currency).await
     }
 
     async fn make_cibc_account(pool: &SqlitePool, currency: &str) -> AccountId {
@@ -909,8 +921,8 @@ mod tests {
         // two different accounts is a legitimate workflow (e.g. a joint
         // card split by cardholder) and should not be rejected.
         let pool = open_in_memory().await.unwrap();
-        let a = make_account(&pool, "Rogers A", "Rogers Bank", "CAD").await;
-        let b = make_account(&pool, "Rogers B", "Rogers Bank", "CAD").await;
+        let a = make_account(&pool, "Rogers A", "Rogers", "CAD").await;
+        let b = make_account(&pool, "Rogers B", "Rogers", "CAD").await;
         let csv = write_temp_csv(FIXTURE);
 
         import_rogers_csv(&pool, a, csv.path()).await.unwrap();

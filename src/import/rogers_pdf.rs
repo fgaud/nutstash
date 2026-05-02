@@ -503,7 +503,7 @@ Feb 9 Feb 10 TEST CAFE VANCOUVER BC 14.21
     async fn make_account(pool: &SqlitePool) -> AccountId {
         let id: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD')
+             VALUES ('Rogers WE', 'Rogers', 'CreditCard', 'CAD')
              RETURNING id",
         )
         .fetch_one(pool)

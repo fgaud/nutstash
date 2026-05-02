@@ -5,7 +5,7 @@ use time::macros::format_description;
 use time::{Date, Duration, OffsetDateTime};
 
 use crate::storage::StorageError;
-use crate::{Account, AccountId, AccountKind, Currency};
+use crate::{Account, AccountId, AccountKind, Currency, Institution};
 
 /// A row shaped for the transactions list view: joins `accounts.name` and
 /// drops the fields the UI doesn't need (category, import_id, hashes).
@@ -558,28 +558,25 @@ pub async fn list_transactions(
         .collect()
 }
 
-/// Insert a new account and return its id. `name`/`institution` are stored
-/// verbatim after trimming. `kind` and `currency` are already validated by
-/// the `AccountKind` / `Currency` types. `multi_currency` opts the account
-/// in to holding rows of arbitrary currency — intended for Wise-shaped
-/// products that bundle multiple currency pockets under one account.
+/// Insert a new account and return its id. `name` is stored verbatim after
+/// trimming. `institution` is the closed-list enum whose profile decides
+/// `currency` and `multi_currency` — callers don't supply those directly, so
+/// the two stay in lockstep with the institution.
 pub async fn create_account(
     pool: &SqlitePool,
     name: &str,
-    institution: &str,
+    institution: Institution,
     kind: AccountKind,
-    currency: Currency,
-    multi_currency: bool,
 ) -> Result<AccountId, StorageError> {
     let id: i64 = sqlx::query(
         "INSERT INTO accounts (name, institution, kind, currency, multi_currency)
          VALUES (?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(name.trim())
-    .bind(institution.trim())
+    .bind(institution.as_str())
     .bind(kind.to_string())
-    .bind(currency.code())
-    .bind(multi_currency as i64)
+    .bind(institution.default_currency().code())
+    .bind(institution.is_multi_currency() as i64)
     .fetch_one(pool)
     .await?
     .get(0);
@@ -587,25 +584,24 @@ pub async fn create_account(
 }
 
 /// Update an existing account's mutable fields. Returns `Ok(false)` if no
-/// row matched `id`.
+/// row matched `id`. Currency and `multi_currency` are re-derived from
+/// `institution` so changing institution flips both together.
 pub async fn update_account(
     pool: &SqlitePool,
     id: AccountId,
     name: &str,
-    institution: &str,
+    institution: Institution,
     kind: AccountKind,
-    currency: Currency,
-    multi_currency: bool,
 ) -> Result<bool, StorageError> {
     let result = sqlx::query(
         "UPDATE accounts SET name = ?, institution = ?, kind = ?, currency = ?, multi_currency = ?
          WHERE id = ?",
     )
     .bind(name.trim())
-    .bind(institution.trim())
+    .bind(institution.as_str())
     .bind(kind.to_string())
-    .bind(currency.code())
-    .bind(multi_currency as i64)
+    .bind(institution.default_currency().code())
+    .bind(institution.is_multi_currency() as i64)
     .bind(id.0)
     .execute(pool)
     .await?;
@@ -652,13 +648,17 @@ pub async fn get_account(
     let kind: AccountKind = kind_str
         .parse()
         .map_err(|_| StorageError::Decode(format!("unknown account kind {kind_str:?}")))?;
+    let institution_str: String = row.get("institution");
+    let institution: Institution = institution_str
+        .parse()
+        .map_err(|_| StorageError::Decode(format!("unknown institution {institution_str:?}")))?;
     let multi_currency: i64 = row.get("multi_currency");
     let opened_at: Option<String> = row.get("opened_at");
     let closed_at: Option<String> = row.get("closed_at");
     Ok(Some(Account {
         id: AccountId(row.get::<i64, _>("id")),
         name: row.get("name"),
-        institution: row.get("institution"),
+        institution,
         kind,
         currency,
         multi_currency: multi_currency != 0,
@@ -685,13 +685,17 @@ pub async fn list_accounts(pool: &SqlitePool) -> Result<Vec<Account>, StorageErr
             let kind: AccountKind = kind_str
                 .parse()
                 .map_err(|_| StorageError::Decode(format!("unknown account kind {kind_str:?}")))?;
+            let institution_str: String = row.get("institution");
+            let institution: Institution = institution_str.parse().map_err(|_| {
+                StorageError::Decode(format!("unknown institution {institution_str:?}"))
+            })?;
             let multi_currency: i64 = row.get("multi_currency");
             let opened_at: Option<String> = row.get("opened_at");
             let closed_at: Option<String> = row.get("closed_at");
             Ok(Account {
                 id: AccountId(row.get::<i64, _>("id")),
                 name: row.get("name"),
-                institution: row.get("institution"),
+                institution,
                 kind,
                 currency,
                 multi_currency: multi_currency != 0,
@@ -737,6 +741,9 @@ mod tests {
 
     #[tokio::test]
     async fn list_accounts_returns_rows_sorted_by_name() {
+        // Every institution in the enum gets a row so sorting-by-name covers
+        // the closed list; Wealthsimple sits between Alpha-Rogers and
+        // Zeta-CIBC to prove alphabetic (not insertion) order.
         let pool = open_in_memory().await.unwrap();
         insert_account(&pool, "Zeta", "CIBC", "Cash", "CAD", None).await;
         insert_account(
@@ -748,21 +755,21 @@ mod tests {
             Some("2024-01-02T03:04:05Z"),
         )
         .await;
-        insert_account(&pool, "Middle", "Questrade", "Brokerage", "USD", None).await;
+        insert_account(&pool, "Middle", "Wealthsimple", "CreditCard", "CAD", None).await;
 
         let got = list_accounts(&pool).await.unwrap();
         let names: Vec<_> = got.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, vec!["Alpha", "Middle", "Zeta"]);
 
         let alpha = &got[0];
-        assert_eq!(alpha.institution, "Rogers");
+        assert_eq!(alpha.institution, Institution::Rogers);
         assert!(matches!(alpha.kind, AccountKind::CreditCard));
         assert_eq!(alpha.currency.code(), "CAD");
         assert!(alpha.opened_at.is_some());
         assert!(alpha.closed_at.is_none());
 
-        assert!(matches!(got[1].kind, AccountKind::Brokerage));
-        assert_eq!(got[1].currency.code(), "USD");
+        assert_eq!(got[1].institution, Institution::Wealthsimple);
+        assert!(matches!(got[1].kind, AccountKind::CreditCard));
     }
 
     #[tokio::test]
@@ -803,7 +810,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('A', 'B', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('A', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -840,33 +847,20 @@ mod tests {
     #[tokio::test]
     async fn update_account_overwrites_mutable_fields() {
         let pool = open_in_memory().await.unwrap();
-        let id = create_account(
-            &pool,
-            "Old",
-            "CIBC",
-            AccountKind::Cash,
-            Currency::Cad,
-            false,
-        )
-        .await
-        .unwrap();
-        let changed = update_account(
-            &pool,
-            id,
-            "New",
-            "Rogers",
-            AccountKind::CreditCard,
-            Currency::Usd,
-            true,
-        )
-        .await
-        .unwrap();
+        let id = create_account(&pool, "Old", Institution::Cibc, AccountKind::Cash)
+            .await
+            .unwrap();
+        let changed = update_account(&pool, id, "New", Institution::Wise, AccountKind::Cash)
+            .await
+            .unwrap();
         assert!(changed);
         let got = get_account(&pool, id).await.unwrap().unwrap();
         assert_eq!(got.name, "New");
-        assert_eq!(got.institution, "Rogers");
-        assert!(matches!(got.kind, AccountKind::CreditCard));
-        assert_eq!(got.currency.code(), "USD");
+        assert_eq!(got.institution, Institution::Wise);
+        assert!(matches!(got.kind, AccountKind::Cash));
+        // Wise's profile flips multi_currency on and keeps CAD as the
+        // declared currency — proves the institution drives both.
+        assert_eq!(got.currency.code(), "CAD");
         assert!(got.multi_currency);
     }
 
@@ -877,10 +871,8 @@ mod tests {
             &pool,
             AccountId(999),
             "X",
-            "Y",
-            AccountKind::Cash,
-            Currency::Cad,
-            false,
+            Institution::Rogers,
+            AccountKind::CreditCard,
         )
         .await
         .unwrap();
@@ -890,26 +882,12 @@ mod tests {
     #[tokio::test]
     async fn delete_account_removes_account_and_its_transactions() {
         let pool = open_in_memory().await.unwrap();
-        let a = create_account(
-            &pool,
-            "A",
-            "B",
-            AccountKind::CreditCard,
-            Currency::Cad,
-            false,
-        )
-        .await
-        .unwrap();
-        let b = create_account(
-            &pool,
-            "B",
-            "C",
-            AccountKind::CreditCard,
-            Currency::Cad,
-            false,
-        )
-        .await
-        .unwrap();
+        let a = create_account(&pool, "A", Institution::Rogers, AccountKind::CreditCard)
+            .await
+            .unwrap();
+        let b = create_account(&pool, "B", Institution::Cibc, AccountKind::CreditCard)
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO transactions (account_id, posted_at, amount, currency, description_raw)
              VALUES (?, '2026-03-15T00:00:00Z', '1.00', 'CAD', 'a'),
@@ -1402,7 +1380,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('USD', 'X', 'CreditCard', 'USD') RETURNING id",
+             VALUES ('USD', 'Rogers', 'CreditCard', 'USD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1458,7 +1436,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let charger: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Spender', 'X', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('Spender', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1466,7 +1444,7 @@ mod tests {
         .get(0);
         let refunder: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('NoSpend', 'X', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('NoSpend', 'CIBC', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await

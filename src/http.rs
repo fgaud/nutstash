@@ -186,7 +186,7 @@ mod tests {
         let parsed: Vec<Account> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "Main");
-        assert_eq!(parsed[0].institution, "CIBC");
+        assert_eq!(parsed[0].institution, crate::Institution::Cibc);
         assert_eq!(parsed[0].currency.code(), "CAD");
     }
 
@@ -203,7 +203,7 @@ mod tests {
     async fn seed_data(pool: &SqlitePool) -> (i64, i64) {
         let rogers: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('Rogers WE', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(pool)
         .await
@@ -507,7 +507,6 @@ mod tests {
             .append_pair("name", "  Brand New  ")
             .append_pair("institution", "CIBC")
             .append_pair("kind", "CreditCard")
-            .append_pair("currency", "CAD")
             .finish();
         let res = app
             .oneshot(
@@ -549,7 +548,6 @@ mod tests {
             .append_pair("name", "   ")
             .append_pair("institution", "CIBC")
             .append_pair("kind", "CreditCard")
-            .append_pair("currency", "CAD")
             .finish();
         let res = app
             .oneshot(
@@ -606,7 +604,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('Rogers WE', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -657,7 +655,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('Rogers WE', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -727,7 +725,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('Rogers WE', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -774,7 +772,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('Rogers WE', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -818,7 +816,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('A', 'B', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('A', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -859,7 +857,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('A', 'B', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('A', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -901,7 +899,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('A', 'B', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('A', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -957,7 +955,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('Rogers WE', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1040,7 +1038,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('Rogers WE', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1082,7 +1080,7 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Rogers WE', 'Rogers Bank', 'CreditCard', 'CAD') RETURNING id",
+             VALUES ('Rogers WE', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1094,19 +1092,29 @@ mod tests {
         let (status, body) = get_body(app, &format!("/accounts/{acct}/edit")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Rogers WE"), "body: {body}");
-        assert!(body.contains("Rogers Bank"), "body: {body}");
+        // The Rogers <option> must carry `selected` so the dropdown opens
+        // on the account's current institution. Match the full opening tag
+        // so a stray `selected` on some other <option> doesn't pass this.
         assert!(
-            body.contains("selected") && body.contains("CreditCard"),
-            "body: {body}"
+            body.contains(r#"<option value="Rogers" data-kinds="CreditCard" selected"#),
+            "Rogers option must be pre-selected; body: {body}"
+        );
+        // Same for the Kind dropdown.
+        assert!(
+            body.contains(r#"<option value="CreditCard" selected"#),
+            "CreditCard kind must be pre-selected; body: {body}"
         );
     }
 
     #[tokio::test]
     async fn update_account_persists_new_values() {
+        // Seed a CIBC/CreditCard account, then flip it to Wise/Cash. Wise's
+        // profile also flips `multi_currency` on, so the update round-trip
+        // covers the institution-derived fields too.
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Old', 'CIBC', 'Cash', 'CAD') RETURNING id",
+             VALUES ('Old', 'CIBC', 'CreditCard', 'CAD') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1117,9 +1125,8 @@ mod tests {
         });
         let body = form_urlencoded::Serializer::new(String::new())
             .append_pair("name", "New Name")
-            .append_pair("institution", "CIBC")
-            .append_pair("kind", "Brokerage")
-            .append_pair("currency", "USD")
+            .append_pair("institution", "Wise")
+            .append_pair("kind", "Cash")
             .finish();
         let res = app
             .oneshot(
@@ -1136,15 +1143,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
-        let row: (String, String, String) =
-            sqlx::query_as("SELECT name, kind, currency FROM accounts WHERE id = ?")
-                .bind(acct)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let row: (String, String, String, String, i64) = sqlx::query_as(
+            "SELECT name, institution, kind, currency, multi_currency FROM accounts WHERE id = ?",
+        )
+        .bind(acct)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(row.0, "New Name");
-        assert_eq!(row.1, "Brokerage");
-        assert_eq!(row.2, "USD");
+        assert_eq!(row.1, "Wise");
+        assert_eq!(row.2, "Cash");
+        assert_eq!(row.3, "CAD");
+        assert_eq!(row.4, 1);
     }
 
     #[tokio::test]

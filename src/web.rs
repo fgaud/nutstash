@@ -11,16 +11,92 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 
 use crate::http::{AppState, WebError};
+use crate::import::ImportKind;
 use crate::storage::repo::{self, AccountBalance, Granularity, TransactionListItem};
-use crate::{Account, AccountId, AccountKind, Currency};
+use crate::{Account, AccountId, AccountKind, Currency, Institution};
 
-const ACCOUNT_KINDS: &[AccountKind] = &[
+const ALL_KINDS: &[AccountKind] = &[
     AccountKind::Cash,
     AccountKind::CreditCard,
     AccountKind::Brokerage,
 ];
 
-const CURRENCIES: &[Currency] = &[Currency::Cad, Currency::Usd, Currency::Eur];
+/// Comma-separated `AccountKind` names for an institution, used as the
+/// `data-kinds` attribute so the client-side Kind-dropdown filter can narrow
+/// the options without a second request.
+fn supported_kinds_attr(inst: Institution) -> String {
+    inst.supported_kinds()
+        .iter()
+        .map(|k| k.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Build an `accept="..."` string covering the MIME types and extensions for
+/// the importers this institution supports. Keeps the file picker from
+/// listing PDF files for an account that only takes CSV, and vice versa.
+fn import_accept_for(importers: &[ImportKind]) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for k in importers {
+        match k {
+            ImportKind::RogersCsv
+            | ImportKind::CibcCsv
+            | ImportKind::WealthsimpleCsv
+            | ImportKind::WiseCsv => {
+                if !parts.contains(&".csv") {
+                    parts.push(".csv");
+                    parts.push("text/csv");
+                }
+            }
+            ImportKind::RogersPdf | ImportKind::CibcPdf => {
+                if !parts.contains(&".pdf") {
+                    parts.push(".pdf");
+                    parts.push("application/pdf");
+                }
+            }
+        }
+    }
+    parts.join(",")
+}
+
+/// Narrow the Kind `<select>` to the currently-selected institution's
+/// `supported_kinds()`. Hooked up via `data-kind-target` (the id of the
+/// target `<select>`) and `data-kinds` (the comma-separated allowed names
+/// on each `<option>`). Preserves the current Kind if it's still valid,
+/// otherwise falls back to the institution's first supported kind.
+const KIND_FILTER_JS: &str = r#"
+(function() {
+    function wire(institutionSel) {
+        var kindId = institutionSel.getAttribute('data-kind-target');
+        var kindSel = document.getElementById(kindId);
+        if (!kindSel) return;
+        var allOptions = Array.prototype.slice.call(kindSel.options).map(function(o) {
+            return { value: o.value, label: o.textContent };
+        });
+        function refresh() {
+            var opt = institutionSel.options[institutionSel.selectedIndex];
+            var allowed = (opt.getAttribute('data-kinds') || '').split(',').filter(Boolean);
+            var prev = kindSel.value;
+            kindSel.innerHTML = '';
+            allOptions.forEach(function(o) {
+                if (allowed.indexOf(o.value) === -1) return;
+                var node = document.createElement('option');
+                node.value = o.value;
+                node.textContent = o.label;
+                kindSel.appendChild(node);
+            });
+            if (allowed.indexOf(prev) !== -1) {
+                kindSel.value = prev;
+            }
+        }
+        institutionSel.addEventListener('change', refresh);
+        refresh();
+    }
+    Array.prototype.slice
+        .call(document.querySelectorAll('select[data-kind-target]'))
+        .forEach(wire);
+})();
+"#;
 
 pub async fn index() -> Redirect {
     Redirect::to("/accounts")
@@ -102,30 +178,24 @@ pub async fn accounts_page(
                     }
                     label {
                         "Institution "
-                        input type="text" name="institution" required placeholder="e.g. CIBC";
+                        select name="institution" required data-kind-target="new-account-kind" {
+                            @for inst in Institution::ALL {
+                                option value=(inst.as_str()) data-kinds=(supported_kinds_attr(*inst))
+                                    { (inst.as_str()) }
+                            }
+                        }
                     }
                     label {
                         "Kind "
-                        select name="kind" required {
-                            @for k in ACCOUNT_KINDS {
+                        select id="new-account-kind" name="kind" required {
+                            @for k in ALL_KINDS {
                                 option value=(k) { (k) }
                             }
                         }
                     }
-                    label {
-                        "Currency "
-                        select name="currency" required {
-                            @for c in CURRENCIES {
-                                option value=(c.code()) { (c.code()) }
-                            }
-                        }
-                    }
-                    label.checkbox {
-                        input type="checkbox" name="multi_currency" value="on";
-                        " Multi-currency (Wise-like accounts)"
-                    }
                     button type="submit" { "Create" }
                 }
+                script { (PreEscaped(KIND_FILTER_JS)) }
             }
         },
     ))
@@ -136,12 +206,6 @@ pub struct NewAccountForm {
     pub name: String,
     pub institution: String,
     pub kind: String,
-    pub currency: String,
-    /// HTML checkboxes submit `on` when checked and omit the field entirely
-    /// when unchecked; accept both shapes (Option of any non-empty string =
-    /// true). `serde(default)` lets the field be missing.
-    #[serde(default)]
-    pub multi_currency: Option<String>,
 }
 
 pub async fn create_account(
@@ -149,31 +213,26 @@ pub async fn create_account(
     Form(form): Form<NewAccountForm>,
 ) -> Result<Redirect, WebError> {
     let name = form.name.trim();
-    let institution = form.institution.trim();
-    if name.is_empty() || institution.is_empty() {
-        return Err(WebError(anyhow::anyhow!(
-            "name and institution are required"
-        )));
+    if name.is_empty() {
+        return Err(WebError(anyhow::anyhow!("name is required")));
     }
+    let institution: Institution = form
+        .institution
+        .parse()
+        .map_err(|_| anyhow::anyhow!("unknown institution {:?}", form.institution))?;
     let kind: AccountKind = form
         .kind
         .parse()
         .map_err(|_| anyhow::anyhow!("unknown account kind {:?}", form.kind))?;
-    let currency: Currency = form
-        .currency
-        .parse()
-        .map_err(|_| anyhow::anyhow!("unknown currency {:?}", form.currency))?;
-    let multi_currency = form.multi_currency.is_some();
+    if !institution.supported_kinds().contains(&kind) {
+        return Err(WebError(anyhow::anyhow!(
+            "{} does not issue {} accounts",
+            institution.as_str(),
+            kind
+        )));
+    }
 
-    repo::create_account(
-        &state.pool,
-        name,
-        institution,
-        kind,
-        currency,
-        multi_currency,
-    )
-    .await?;
+    repo::create_account(&state.pool, name, institution, kind).await?;
 
     let qs = form_urlencoded::Serializer::new(String::new())
         .append_pair("created", name)
@@ -200,31 +259,27 @@ pub async fn edit_account_page(
                 }
                 label {
                     "Institution "
-                    input type="text" name="institution" required value=(acct.institution);
+                    select name="institution" required data-kind-target="edit-account-kind" {
+                        @for inst in Institution::ALL {
+                            option value=(inst.as_str())
+                                data-kinds=(supported_kinds_attr(*inst))
+                                selected[*inst == acct.institution]
+                                { (inst.as_str()) }
+                        }
+                    }
                 }
                 label {
                     "Kind "
-                    select name="kind" required {
-                        @for k in ACCOUNT_KINDS {
+                    select id="edit-account-kind" name="kind" required {
+                        @for k in ALL_KINDS {
                             option value=(k) selected[*k == acct.kind] { (k) }
                         }
                     }
                 }
-                label {
-                    "Currency "
-                    select name="currency" required {
-                        @for c in CURRENCIES {
-                            option value=(c.code()) selected[*c == acct.currency] { (c.code()) }
-                        }
-                    }
-                }
-                label.checkbox {
-                    input type="checkbox" name="multi_currency" value="on" checked[acct.multi_currency];
-                    " Multi-currency (Wise-like accounts)"
-                }
                 button type="submit" { "Save" }
                 a href="/accounts" { "Cancel" }
             }
+            script { (PreEscaped(KIND_FILTER_JS)) }
         },
     ))
 }
@@ -235,32 +290,27 @@ pub async fn update_account(
     Form(form): Form<NewAccountForm>,
 ) -> Result<Redirect, WebError> {
     let name = form.name.trim();
-    let institution = form.institution.trim();
-    if name.is_empty() || institution.is_empty() {
-        return Err(WebError(anyhow::anyhow!(
-            "name and institution are required"
-        )));
+    if name.is_empty() {
+        return Err(WebError(anyhow::anyhow!("name is required")));
     }
+    let institution: Institution = form
+        .institution
+        .parse()
+        .map_err(|_| anyhow::anyhow!("unknown institution {:?}", form.institution))?;
     let kind: AccountKind = form
         .kind
         .parse()
         .map_err(|_| anyhow::anyhow!("unknown account kind {:?}", form.kind))?;
-    let currency: Currency = form
-        .currency
-        .parse()
-        .map_err(|_| anyhow::anyhow!("unknown currency {:?}", form.currency))?;
-    let multi_currency = form.multi_currency.is_some();
+    if !institution.supported_kinds().contains(&kind) {
+        return Err(WebError(anyhow::anyhow!(
+            "{} does not issue {} accounts",
+            institution.as_str(),
+            kind
+        )));
+    }
 
-    let found = repo::update_account(
-        &state.pool,
-        AccountId(account_id),
-        name,
-        institution,
-        kind,
-        currency,
-        multi_currency,
-    )
-    .await?;
+    let found =
+        repo::update_account(&state.pool, AccountId(account_id), name, institution, kind).await?;
     if !found {
         return Err(WebError(anyhow::anyhow!("account {account_id} not found")));
     }
@@ -438,10 +488,12 @@ fn account_row(a: &Account, balances: &HashMap<i64, AccountBalance>) -> Markup {
         "Delete {} and all its transactions? This cannot be undone.",
         a.name
     );
+    let importers = a.institution.supported_importers();
+    let accept = import_accept_for(importers);
     html! {
         tr {
             td { (a.name) }
-            td { (a.institution) }
+            td { (a.institution.as_str()) }
             td { (a.kind) }
             td { (a.currency.code()) }
             (balance_cell)
@@ -450,14 +502,11 @@ fn account_row(a: &Account, balances: &HashMap<i64, AccountBalance>) -> Markup {
                 form method="post" action=(import_action) enctype="multipart/form-data" {
                     select name="source" required {
                         option value="auto" selected { "Auto-detect" }
-                        option value="rogers" { "Rogers CSV" }
-                        option value="cibc" { "CIBC CSV" }
-                        option value="wealthsimple" { "Wealthsimple CSV" }
-                        option value="wise" { "Wise CSV" }
-                        option value="rogers_pdf" { "Rogers PDF statement" }
-                        option value="cibc_pdf" { "CIBC PDF statement" }
+                        @for k in importers {
+                            option value=(k.as_str()) { (k.label()) }
+                        }
                     }
-                    input type="file" name="file" accept=".csv,text/csv,.pdf,application/pdf" multiple required;
+                    input type="file" name="file" accept=(accept) multiple required;
                     button type="submit" { "Import" }
                 }
             }
