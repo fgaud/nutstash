@@ -8,6 +8,7 @@ use time::Date;
 
 use super::{ImportError, PendingInsert};
 use crate::account::AccountId;
+use crate::money::Currency;
 
 /// One row of a Rogers Bank credit-card CSV export.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +137,7 @@ impl RogersRow {
             account_id,
             posted_at_rfc3339,
             amount: self.amount,
+            currency: Currency::Cad,
             description_raw: self.merchant.clone(),
             merchant: Some(self.merchant.clone()),
             memo,

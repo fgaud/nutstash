@@ -321,6 +321,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accounts_page_renders_per_currency_balances_for_multi_currency_account() {
+        // Multi-currency accounts render one line per currency pocket, each
+        // with its own sign class. No single-number aggregate.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency, multi_currency)
+             VALUES ('Wise', 'Wise', 'Cash', 'CAD', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        sqlx::query(
+            "INSERT INTO transactions (account_id, posted_at, amount, currency, description_raw)
+             VALUES (?, '2026-04-10T00:00:00Z', '100.00', 'CAD', 'a'),
+                    (?, '2026-04-11T00:00:00Z', '7.50', 'USD', 'b'),
+                    (?, '2026-04-12T00:00:00Z', '-3.00', 'EUR', 'c')",
+        )
+        .bind(acct)
+        .bind(acct)
+        .bind(acct)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, "/accounts").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("100.00 CAD"), "body: {body}");
+        assert!(body.contains("7.50 USD"), "body: {body}");
+        assert!(body.contains("-3.00 EUR"), "body: {body}");
+        // The negative EUR pocket should carry the neg class.
+        assert!(body.contains("class=\"num neg\">-3.00 EUR"), "body: {body}");
+    }
+
+    #[tokio::test]
     async fn transactions_page_lists_all_when_unfiltered() {
         let pool = open_in_memory().await.unwrap();
         seed_data(&pool).await;

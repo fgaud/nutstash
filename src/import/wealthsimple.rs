@@ -8,6 +8,7 @@ use time::Date;
 
 use super::{ImportError, PendingInsert};
 use crate::account::AccountId;
+use crate::money::Currency;
 
 /// One row of a Wealthsimple credit-card CSV export.
 ///
@@ -161,6 +162,7 @@ impl WealthsimpleRow {
             account_id,
             posted_at_rfc3339,
             amount: self.amount,
+            currency: Currency::Cad,
             description_raw: self.details.clone(),
             merchant: Some(self.details.clone()),
             memo,

@@ -8,6 +8,7 @@ use time::Date;
 
 use super::{ImportError, PendingInsert};
 use crate::account::AccountId;
+use crate::money::Currency;
 
 /// One row of a CIBC credit-card CSV export. The CSV is headerless with the
 /// column order `[date, description, debit, credit, card_number]`; exactly
@@ -94,6 +95,7 @@ impl CibcRow {
             account_id,
             posted_at_rfc3339,
             amount: self.amount,
+            currency: Currency::Cad,
             description_raw: self.description.clone(),
             merchant: None,
             memo,

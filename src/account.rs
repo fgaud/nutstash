@@ -22,6 +22,12 @@ pub struct Account {
     pub institution: String,
     pub kind: AccountKind,
     pub currency: Currency,
+    /// When true, transactions on this account may carry a currency other
+    /// than `currency`. Enables multi-currency products like Wise that hold
+    /// CAD + USD + EUR pockets under one logical account. Single-currency
+    /// imports (Rogers, CIBC, Wealthsimple) leave this false and keep the
+    /// hard check that rejects off-currency rows at import time.
+    pub multi_currency: bool,
     pub opened_at: Option<OffsetDateTime>,
     pub closed_at: Option<OffsetDateTime>,
 }
@@ -70,6 +76,7 @@ mod tests {
             institution: "CIBC".into(),
             kind: AccountKind::Cash,
             currency: Currency::Cad,
+            multi_currency: false,
             opened_at: None,
             closed_at: None,
         };

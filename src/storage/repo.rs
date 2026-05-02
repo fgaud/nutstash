@@ -32,19 +32,31 @@ fn parse_dt(s: Option<&str>) -> Result<Option<OffsetDateTime>, StorageError> {
     }
 }
 
-/// Balance per account, counting only transactions whose currency matches
-/// the account's currency. Accounts with no matching transactions are
-/// omitted from the map; callers should treat absence as zero.
+/// Balance for one account. `Single` is the common case (Rogers, CIBC,
+/// Wealthsimple): one currency, one number. `MultiCurrency` covers accounts
+/// flagged `multi_currency = 1` (Wise), where rows in CAD/USD/EUR coexist
+/// and no single-number total is meaningful.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountBalance {
+    Single(Decimal),
+    MultiCurrency(Vec<(Currency, Decimal)>),
+}
+
+/// Balance per account. Accounts with no matching transactions are omitted
+/// from the map; callers should treat absence as zero.
 ///
-/// If a PDF statement has been imported for an account, the oldest such
-/// statement's `previous_balance` is used as an anchor and the balance
-/// becomes `previous_balance + sum(transactions on/after period_start)`.
-/// This is more accurate than summing every imported transaction when the
-/// CSV export doesn't reach back to account opening — the oldest statement
-/// is the earliest ground truth we have.
+/// For **single-currency accounts**: counts only transactions whose
+/// currency matches the account's currency. If a PDF statement has been
+/// imported for that account, the oldest statement's `previous_balance` is
+/// used as an anchor and the balance becomes
+/// `previous_balance + sum(transactions on/after period_start)`. This is
+/// more accurate than summing every imported transaction when the CSV
+/// export doesn't reach back to account opening.
 ///
-/// If no such anchor exists (CSV-only accounts, or the oldest PDF is
-/// missing a balance line), falls back to summing every transaction.
+/// For **multi-currency accounts** (Wise): groups transactions by each
+/// row's `currency`, sums each group into a `Decimal`, and returns them
+/// sorted by currency code. The PDF anchor logic is bypassed because Wise
+/// has no PDF importer — its CSV reaches back to account opening.
 ///
 /// Performance: O(N) over transactions because SQLite coerces NUMERIC text
 /// to REAL in `SUM()` and would lose cents precision, so the sum is done
@@ -52,8 +64,25 @@ fn parse_dt(s: Option<&str>) -> Result<Option<OffsetDateTime>, StorageError> {
 /// rows).
 pub async fn account_balances(
     pool: &SqlitePool,
-) -> Result<std::collections::HashMap<i64, Decimal>, StorageError> {
+) -> Result<std::collections::HashMap<i64, AccountBalance>, StorageError> {
     use std::collections::HashMap;
+
+    // Load every account's currency and multi-currency flag up front — we
+    // need both to decide which balance shape to return and (for single-
+    // currency accounts) which currency to filter transactions on.
+    let account_rows = sqlx::query("SELECT id, currency, multi_currency FROM accounts")
+        .fetch_all(pool)
+        .await?;
+    let mut account_info: HashMap<i64, (Currency, bool)> = HashMap::new();
+    for row in account_rows {
+        let id: i64 = row.get("id");
+        let currency_s: String = row.get("currency");
+        let multi: i64 = row.get("multi_currency");
+        let currency: Currency = currency_s.parse().map_err(|_| {
+            StorageError::Decode(format!("invalid account currency {currency_s:?}"))
+        })?;
+        account_info.insert(id, (currency, multi != 0));
+    }
 
     // Fetch every (account, previous_balance, period_start) tuple from PDF
     // statement imports (rogers_pdf, cibc_pdf) that have both values, then
@@ -88,7 +117,8 @@ pub async fn account_balances(
          WHERE i.source_kind IN ('rogers_pdf', 'cibc_pdf')
            AND i.previous_balance IS NOT NULL
            AND i.period_start     IS NOT NULL
-           AND t.currency = a.currency",
+           AND t.currency = a.currency
+           AND a.multi_currency = 0",
     )
     .fetch_all(pool)
     .await?;
@@ -109,39 +139,69 @@ pub async fn account_balances(
         }
     }
 
+    // Single-currency accounts filter by account currency in SQL (same as
+    // before). Multi-currency accounts pass every row through and group by
+    // the row's currency in Rust. Handled with one UNION-ALL query so we
+    // keep a single scan of `transactions`.
     let rows = sqlx::query(
         "SELECT t.account_id,
+                t.currency AS row_currency,
                 CAST(t.amount AS TEXT) AS amount,
-                substr(t.posted_at, 1, 10) AS posted_date
+                substr(t.posted_at, 1, 10) AS posted_date,
+                a.multi_currency AS multi_currency
          FROM transactions t
          JOIN accounts a ON a.id = t.account_id
-         WHERE t.currency = a.currency",
+         WHERE (a.multi_currency = 1) OR (t.currency = a.currency)",
     )
     .fetch_all(pool)
     .await?;
 
-    let mut out: HashMap<i64, Decimal> = HashMap::new();
+    let mut single_totals: HashMap<i64, Decimal> = HashMap::new();
+    let mut multi_totals: HashMap<i64, HashMap<Currency, Decimal>> = HashMap::new();
     for row in rows {
         let account_id: i64 = row.get("account_id");
+        let row_currency_s: String = row.get("row_currency");
         let amount_str: String = row.get("amount");
         let posted_date: String = row.get("posted_date");
+        let multi_currency: i64 = row.get("multi_currency");
         let amount: Decimal = amount_str
             .parse()
             .map_err(|e| StorageError::Decode(format!("invalid amount {amount_str:?}: {e}")))?;
 
-        // Skip transactions that predate an anchor for this account — the
-        // anchor's previous_balance already accounts for them.
-        if let Some((_, start)) = anchors.get(&account_id) {
-            if posted_date.as_str() < start.as_str() {
-                continue;
+        if multi_currency != 0 {
+            let currency: Currency = row_currency_s.parse().map_err(|_| {
+                StorageError::Decode(format!("invalid transaction currency {row_currency_s:?}"))
+            })?;
+            *multi_totals
+                .entry(account_id)
+                .or_default()
+                .entry(currency)
+                .or_insert(Decimal::ZERO) += amount;
+        } else {
+            // Skip transactions that predate an anchor for this account —
+            // the anchor's previous_balance already accounts for them.
+            if let Some((_, start)) = anchors.get(&account_id) {
+                if posted_date.as_str() < start.as_str() {
+                    continue;
+                }
             }
+            *single_totals.entry(account_id).or_insert(Decimal::ZERO) += amount;
         }
-        *out.entry(account_id).or_insert(Decimal::ZERO) += amount;
     }
 
-    // Add in each account's anchor amount.
+    // Fold anchors into single-currency totals.
     for (account_id, (prev, _)) in &anchors {
-        *out.entry(*account_id).or_insert(Decimal::ZERO) += *prev;
+        *single_totals.entry(*account_id).or_insert(Decimal::ZERO) += *prev;
+    }
+
+    let mut out: HashMap<i64, AccountBalance> = HashMap::new();
+    for (account_id, total) in single_totals {
+        out.insert(account_id, AccountBalance::Single(total));
+    }
+    for (account_id, per_currency) in multi_totals {
+        let mut entries: Vec<(Currency, Decimal)> = per_currency.into_iter().collect();
+        entries.sort_by_key(|(c, _)| c.code());
+        out.insert(account_id, AccountBalance::MultiCurrency(entries));
     }
 
     Ok(out)
@@ -500,22 +560,26 @@ pub async fn list_transactions(
 
 /// Insert a new account and return its id. `name`/`institution` are stored
 /// verbatim after trimming. `kind` and `currency` are already validated by
-/// the `AccountKind` / `Currency` types.
+/// the `AccountKind` / `Currency` types. `multi_currency` opts the account
+/// in to holding rows of arbitrary currency — intended for Wise-shaped
+/// products that bundle multiple currency pockets under one account.
 pub async fn create_account(
     pool: &SqlitePool,
     name: &str,
     institution: &str,
     kind: AccountKind,
     currency: Currency,
+    multi_currency: bool,
 ) -> Result<AccountId, StorageError> {
     let id: i64 = sqlx::query(
-        "INSERT INTO accounts (name, institution, kind, currency)
-         VALUES (?, ?, ?, ?) RETURNING id",
+        "INSERT INTO accounts (name, institution, kind, currency, multi_currency)
+         VALUES (?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(name.trim())
     .bind(institution.trim())
     .bind(kind.to_string())
     .bind(currency.code())
+    .bind(multi_currency as i64)
     .fetch_one(pool)
     .await?
     .get(0);
@@ -531,15 +595,17 @@ pub async fn update_account(
     institution: &str,
     kind: AccountKind,
     currency: Currency,
+    multi_currency: bool,
 ) -> Result<bool, StorageError> {
     let result = sqlx::query(
-        "UPDATE accounts SET name = ?, institution = ?, kind = ?, currency = ?
+        "UPDATE accounts SET name = ?, institution = ?, kind = ?, currency = ?, multi_currency = ?
          WHERE id = ?",
     )
     .bind(name.trim())
     .bind(institution.trim())
     .bind(kind.to_string())
     .bind(currency.code())
+    .bind(multi_currency as i64)
     .bind(id.0)
     .execute(pool)
     .await?;
@@ -570,7 +636,7 @@ pub async fn get_account(
     id: AccountId,
 ) -> Result<Option<Account>, StorageError> {
     let row = sqlx::query(
-        "SELECT id, name, institution, kind, currency, opened_at, closed_at
+        "SELECT id, name, institution, kind, currency, multi_currency, opened_at, closed_at
          FROM accounts WHERE id = ?",
     )
     .bind(id.0)
@@ -586,6 +652,7 @@ pub async fn get_account(
     let kind: AccountKind = kind_str
         .parse()
         .map_err(|_| StorageError::Decode(format!("unknown account kind {kind_str:?}")))?;
+    let multi_currency: i64 = row.get("multi_currency");
     let opened_at: Option<String> = row.get("opened_at");
     let closed_at: Option<String> = row.get("closed_at");
     Ok(Some(Account {
@@ -594,6 +661,7 @@ pub async fn get_account(
         institution: row.get("institution"),
         kind,
         currency,
+        multi_currency: multi_currency != 0,
         opened_at: parse_dt(opened_at.as_deref())?,
         closed_at: parse_dt(closed_at.as_deref())?,
     }))
@@ -601,7 +669,7 @@ pub async fn get_account(
 
 pub async fn list_accounts(pool: &SqlitePool) -> Result<Vec<Account>, StorageError> {
     let rows = sqlx::query(
-        "SELECT id, name, institution, kind, currency, opened_at, closed_at
+        "SELECT id, name, institution, kind, currency, multi_currency, opened_at, closed_at
          FROM accounts ORDER BY name",
     )
     .fetch_all(pool)
@@ -617,6 +685,7 @@ pub async fn list_accounts(pool: &SqlitePool) -> Result<Vec<Account>, StorageErr
             let kind: AccountKind = kind_str
                 .parse()
                 .map_err(|_| StorageError::Decode(format!("unknown account kind {kind_str:?}")))?;
+            let multi_currency: i64 = row.get("multi_currency");
             let opened_at: Option<String> = row.get("opened_at");
             let closed_at: Option<String> = row.get("closed_at");
             Ok(Account {
@@ -625,6 +694,7 @@ pub async fn list_accounts(pool: &SqlitePool) -> Result<Vec<Account>, StorageErr
                 institution: row.get("institution"),
                 kind,
                 currency,
+                multi_currency: multi_currency != 0,
                 opened_at: parse_dt(opened_at.as_deref())?,
                 closed_at: parse_dt(closed_at.as_deref())?,
             })
@@ -753,7 +823,10 @@ mod tests {
         .unwrap();
 
         let balances = account_balances(&pool).await.unwrap();
-        assert_eq!(balances.get(&acct).copied(), Some(Decimal::new(700, 2)));
+        assert_eq!(
+            balances.get(&acct),
+            Some(&AccountBalance::Single(Decimal::new(700, 2)))
+        );
     }
 
     async fn row_count(pool: &SqlitePool, table: &str) -> i64 {
@@ -767,9 +840,16 @@ mod tests {
     #[tokio::test]
     async fn update_account_overwrites_mutable_fields() {
         let pool = open_in_memory().await.unwrap();
-        let id = create_account(&pool, "Old", "CIBC", AccountKind::Cash, Currency::Cad)
-            .await
-            .unwrap();
+        let id = create_account(
+            &pool,
+            "Old",
+            "CIBC",
+            AccountKind::Cash,
+            Currency::Cad,
+            false,
+        )
+        .await
+        .unwrap();
         let changed = update_account(
             &pool,
             id,
@@ -777,6 +857,7 @@ mod tests {
             "Rogers",
             AccountKind::CreditCard,
             Currency::Usd,
+            true,
         )
         .await
         .unwrap();
@@ -786,6 +867,7 @@ mod tests {
         assert_eq!(got.institution, "Rogers");
         assert!(matches!(got.kind, AccountKind::CreditCard));
         assert_eq!(got.currency.code(), "USD");
+        assert!(got.multi_currency);
     }
 
     #[tokio::test]
@@ -798,6 +880,7 @@ mod tests {
             "Y",
             AccountKind::Cash,
             Currency::Cad,
+            false,
         )
         .await
         .unwrap();
@@ -807,12 +890,26 @@ mod tests {
     #[tokio::test]
     async fn delete_account_removes_account_and_its_transactions() {
         let pool = open_in_memory().await.unwrap();
-        let a = create_account(&pool, "A", "B", AccountKind::CreditCard, Currency::Cad)
-            .await
-            .unwrap();
-        let b = create_account(&pool, "B", "C", AccountKind::CreditCard, Currency::Cad)
-            .await
-            .unwrap();
+        let a = create_account(
+            &pool,
+            "A",
+            "B",
+            AccountKind::CreditCard,
+            Currency::Cad,
+            false,
+        )
+        .await
+        .unwrap();
+        let b = create_account(
+            &pool,
+            "B",
+            "C",
+            AccountKind::CreditCard,
+            Currency::Cad,
+            false,
+        )
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO transactions (account_id, posted_at, amount, currency, description_raw)
              VALUES (?, '2026-03-15T00:00:00Z', '1.00', 'CAD', 'a'),
@@ -934,7 +1031,10 @@ mod tests {
 
         let balances = account_balances(&pool).await.unwrap();
         // 500 (anchor) + 100 (Jan) + 50 (Feb) = 650.00
-        assert_eq!(balances.get(&acct).copied(), Some(Decimal::new(65000, 2)));
+        assert_eq!(
+            balances.get(&acct),
+            Some(&AccountBalance::Single(Decimal::new(65000, 2)))
+        );
     }
 
     #[tokio::test]
@@ -966,7 +1066,10 @@ mod tests {
 
         let balances = account_balances(&pool).await.unwrap();
         // 500 (anchor) + 39.63 = 539.63
-        assert_eq!(balances.get(&acct).copied(), Some(Decimal::new(53963, 2)));
+        assert_eq!(
+            balances.get(&acct),
+            Some(&AccountBalance::Single(Decimal::new(53963, 2)))
+        );
     }
 
     #[tokio::test]
@@ -994,7 +1097,10 @@ mod tests {
         .unwrap();
 
         let balances = account_balances(&pool).await.unwrap();
-        assert_eq!(balances.get(&acct).copied(), Some(Decimal::new(700, 2)));
+        assert_eq!(
+            balances.get(&acct),
+            Some(&AccountBalance::Single(Decimal::new(700, 2)))
+        );
     }
 
     #[tokio::test]
@@ -1042,7 +1148,93 @@ mod tests {
 
         let balances = account_balances(&pool).await.unwrap();
         // No CAD transactions, no anchor → account omitted from the map.
-        assert_eq!(balances.get(&acct).copied(), None);
+        assert_eq!(balances.get(&acct), None);
+    }
+
+    #[tokio::test]
+    async fn account_balance_lists_per_currency_for_multi_currency_account() {
+        // A Wise-style account (multi_currency = 1) holds rows in multiple
+        // currencies. Balance must be reported per-currency, sorted by code,
+        // bypassing the PDF anchor logic.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency, multi_currency)
+             VALUES ('Wise', 'Wise', 'Cash', 'CAD', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        sqlx::query(
+            "INSERT INTO transactions
+               (account_id, posted_at, amount, currency, description_raw)
+             VALUES (?, '2026-03-15T00:00:00Z', '100.00', 'CAD', 'a'),
+                    (?, '2026-03-16T00:00:00Z', '-25.00', 'CAD', 'b'),
+                    (?, '2026-03-17T00:00:00Z', '7.50', 'USD', 'c'),
+                    (?, '2026-03-18T00:00:00Z', '10.00', 'EUR', 'd')",
+        )
+        .bind(acct)
+        .bind(acct)
+        .bind(acct)
+        .bind(acct)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let balances = account_balances(&pool).await.unwrap();
+        assert_eq!(
+            balances.get(&acct),
+            Some(&AccountBalance::MultiCurrency(vec![
+                (Currency::Cad, Decimal::new(7500, 2)),
+                (Currency::Eur, Decimal::new(1000, 2)),
+                (Currency::Usd, Decimal::new(750, 2)),
+            ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_currency_account_skips_pdf_anchor() {
+        // Defensive: even if a PDF statement happens to be linked to a
+        // multi_currency account (shouldn't happen in practice — no PDF
+        // importer targets Wise), the anchor must not add itself in.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency, multi_currency)
+             VALUES ('Wise', 'Wise', 'Cash', 'CAD', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let import_id = seed_pdf_import(
+            &pool,
+            "rogers_pdf",
+            "500.00",
+            "600.00",
+            "2026-01-01",
+            "2026-01-31",
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO transactions
+               (account_id, posted_at, amount, currency,
+                description_raw, import_id, source_row_hash)
+             VALUES (?, '2026-03-15T00:00:00Z', '42.00', 'CAD', 'a', ?, 'mc-a')",
+        )
+        .bind(acct)
+        .bind(import_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let balances = account_balances(&pool).await.unwrap();
+        assert_eq!(
+            balances.get(&acct),
+            Some(&AccountBalance::MultiCurrency(vec![(
+                Currency::Cad,
+                Decimal::new(4200, 2),
+            )]))
+        );
     }
 
     use time::macros::date;

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 
 use crate::http::{AppState, WebError};
-use crate::storage::repo::{self, Granularity, TransactionListItem};
+use crate::storage::repo::{self, AccountBalance, Granularity, TransactionListItem};
 use crate::{Account, AccountId, AccountKind, Currency};
 
 const ACCOUNT_KINDS: &[AccountKind] = &[
@@ -120,6 +120,10 @@ pub async fn accounts_page(
                             }
                         }
                     }
+                    label.checkbox {
+                        input type="checkbox" name="multi_currency" value="on";
+                        " Multi-currency (Wise-like accounts)"
+                    }
                     button type="submit" { "Create" }
                 }
             }
@@ -133,6 +137,11 @@ pub struct NewAccountForm {
     pub institution: String,
     pub kind: String,
     pub currency: String,
+    /// HTML checkboxes submit `on` when checked and omit the field entirely
+    /// when unchecked; accept both shapes (Option of any non-empty string =
+    /// true). `serde(default)` lets the field be missing.
+    #[serde(default)]
+    pub multi_currency: Option<String>,
 }
 
 pub async fn create_account(
@@ -154,8 +163,17 @@ pub async fn create_account(
         .currency
         .parse()
         .map_err(|_| anyhow::anyhow!("unknown currency {:?}", form.currency))?;
+    let multi_currency = form.multi_currency.is_some();
 
-    repo::create_account(&state.pool, name, institution, kind, currency).await?;
+    repo::create_account(
+        &state.pool,
+        name,
+        institution,
+        kind,
+        currency,
+        multi_currency,
+    )
+    .await?;
 
     let qs = form_urlencoded::Serializer::new(String::new())
         .append_pair("created", name)
@@ -200,6 +218,10 @@ pub async fn edit_account_page(
                         }
                     }
                 }
+                label.checkbox {
+                    input type="checkbox" name="multi_currency" value="on" checked[acct.multi_currency];
+                    " Multi-currency (Wise-like accounts)"
+                }
                 button type="submit" { "Save" }
                 a href="/accounts" { "Cancel" }
             }
@@ -227,6 +249,7 @@ pub async fn update_account(
         .currency
         .parse()
         .map_err(|_| anyhow::anyhow!("unknown currency {:?}", form.currency))?;
+    let multi_currency = form.multi_currency.is_some();
 
     let found = repo::update_account(
         &state.pool,
@@ -235,6 +258,7 @@ pub async fn update_account(
         institution,
         kind,
         currency,
+        multi_currency,
     )
     .await?;
     if !found {
@@ -404,22 +428,8 @@ fn format_upload_err(e: &axum::extract::multipart::MultipartError) -> String {
     }
 }
 
-fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
-    let raw = balances.get(&a.id.0).copied().unwrap_or(Decimal::ZERO);
-    // Show the balance from the account holder's perspective: positive means
-    // "you have this much", negative means "you owe / overdrawn". For a
-    // CreditCard the CSV sum runs positive when you owe money, so flip it.
-    let display = match a.kind {
-        AccountKind::CreditCard => -raw,
-        AccountKind::Cash | AccountKind::Brokerage => raw,
-    };
-    let balance_class = if display.is_zero() {
-        "num"
-    } else if display.is_sign_negative() {
-        "num neg"
-    } else {
-        "num pos"
-    };
+fn account_row(a: &Account, balances: &HashMap<i64, AccountBalance>) -> Markup {
+    let balance_cell = render_balance_cell(a, balances.get(&a.id.0));
     let tx_href = format!("/transactions?account_id={}", a.id.0);
     let import_action = format!("/accounts/{}/import", a.id.0);
     let edit_href = format!("/accounts/{}/edit", a.id.0);
@@ -434,7 +444,7 @@ fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
             td { (a.institution) }
             td { (a.kind) }
             td { (a.currency.code()) }
-            td class=(balance_class) { (format_money(display, a.currency.code())) }
+            (balance_cell)
             td.num { a href=(tx_href) { "View" } }
             td.import-cell {
                 form method="post" action=(import_action) enctype="multipart/form-data" {
@@ -443,6 +453,7 @@ fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
                         option value="rogers" { "Rogers CSV" }
                         option value="cibc" { "CIBC CSV" }
                         option value="wealthsimple" { "Wealthsimple CSV" }
+                        option value="wise" { "Wise CSV" }
                         option value="rogers_pdf" { "Rogers PDF statement" }
                         option value="cibc_pdf" { "CIBC PDF statement" }
                     }
@@ -457,6 +468,49 @@ fn account_row(a: &Account, balances: &HashMap<i64, Decimal>) -> Markup {
                 }
             }
         }
+    }
+}
+
+/// Render the balance `<td>` for an account row. Single-currency accounts
+/// get one value (sign-flipped for credit cards); multi-currency accounts
+/// get one line per currency with its own sign class. Absence of a key in
+/// `balances` is treated as zero.
+fn render_balance_cell(a: &Account, balance: Option<&AccountBalance>) -> Markup {
+    match balance {
+        None => html! {
+            td class="num" { (format_money(Decimal::ZERO, a.currency.code())) }
+        },
+        Some(AccountBalance::Single(raw)) => {
+            // Show the balance from the account holder's perspective:
+            // positive = "you have this much", negative = "you owe". A
+            // CreditCard sum runs positive when you owe money, so flip.
+            let display = match a.kind {
+                AccountKind::CreditCard => -*raw,
+                AccountKind::Cash | AccountKind::Brokerage => *raw,
+            };
+            let class = sign_class(display);
+            html! { td class=(class) { (format_money(display, a.currency.code())) } }
+        }
+        Some(AccountBalance::MultiCurrency(entries)) => html! {
+            td class="num multi" {
+                @for (i, (currency, amount)) in entries.iter().enumerate() {
+                    @if i > 0 { br; }
+                    span class=(sign_class(*amount)) {
+                        (format_money(*amount, currency.code()))
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn sign_class(amount: Decimal) -> &'static str {
+    if amount.is_zero() {
+        "num"
+    } else if amount.is_sign_negative() {
+        "num neg"
+    } else {
+        "num pos"
     }
 }
 

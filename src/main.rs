@@ -9,7 +9,7 @@ use nutstash::account::AccountId;
 use nutstash::http::{router, AppState};
 use nutstash::import::{
     detect_source, import_bytes_as, import_cibc_csv, import_cibc_pdf, import_rogers_csv,
-    import_rogers_pdf, import_wealthsimple_csv,
+    import_rogers_pdf, import_wealthsimple_csv, import_wise_csv,
 };
 use sqlx::SqlitePool;
 use tower_http::trace::TraceLayer;
@@ -93,6 +93,14 @@ enum ImportSource {
     /// Import a Wealthsimple credit-card CSV export.
     Wealthsimple {
         /// Target account id. Must be an existing CAD account.
+        #[arg(long)]
+        account_id: i64,
+        /// Path to the CSV file.
+        file: PathBuf,
+    },
+    /// Import a Wise (TransferWise) multi-currency CSV export.
+    Wise {
+        /// Target account id. Must be a multi-currency account.
         #[arg(long)]
         account_id: i64,
         /// Path to the CSV file.
@@ -271,6 +279,18 @@ async fn run(cmd: Command, pool: &SqlitePool, out: &mut dyn Write) -> anyhow::Re
                 summary.total, summary.inserted, summary.skipped_duplicates
             )?;
         }
+        Command::Import {
+            source: ImportSource::Wise { account_id, file },
+        } => {
+            let summary = import_wise_csv(pool, AccountId(account_id), &file)
+                .await
+                .with_context(|| format!("import wise csv {}", file.display()))?;
+            writeln!(
+                out,
+                "wise: total={} inserted={} skipped_duplicates={}",
+                summary.total, summary.inserted, summary.skipped_duplicates
+            )?;
+        }
         Command::Wipe { .. } => unreachable!("Wipe is handled before opening the pool"),
     }
     Ok(())
@@ -320,6 +340,48 @@ mod tests {
         Command::Import {
             source: ImportSource::Auto { account_id, file },
         }
+    }
+
+    fn wise_cmd(account_id: i64, file: PathBuf) -> Command {
+        Command::Import {
+            source: ImportSource::Wise { account_id, file },
+        }
+    }
+
+    async fn seed_wise_account(pool: &SqlitePool) -> i64 {
+        sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency, multi_currency)
+             VALUES ('Wise', 'Wise', 'Cash', 'CAD', 1)
+             RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .get(0)
+    }
+
+    #[tokio::test]
+    async fn import_wise_prints_summary_then_rejects_reimport() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = seed_wise_account(&pool).await;
+        let file = fixture_path("wise_sample.csv");
+
+        let mut out = Vec::<u8>::new();
+        run(wise_cmd(acct, file.clone()), &pool, &mut out)
+            .await
+            .unwrap();
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(stdout.contains("total=5"), "stdout: {stdout}");
+        assert!(stdout.contains("inserted=5"), "stdout: {stdout}");
+
+        let mut out2 = Vec::<u8>::new();
+        let err = run(wise_cmd(acct, file), &pool, &mut out2)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("file already imported"),
+            "chain: {err:#}"
+        );
     }
 
     #[tokio::test]

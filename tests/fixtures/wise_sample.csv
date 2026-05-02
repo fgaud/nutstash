@@ -1,0 +1,6 @@
+"TransferWise ID",Date,"Date Time",Amount,Currency,Description,"Payment Reference","Running Balance","Exchange From","Exchange To","Exchange Rate","Payer Name","Payee Name","Payee Account Number",Merchant,"Card Last Four Digits","Card Holder Full Name",Attachment,Note,"Total fees","Exchange To Amount","Transaction Type","Transaction Details Type"
+CARD-1005,15-03-2026,"15-03-2026 10:00:00.000",5.00,CAD,"Card refund from TEST CAFE",,32.66,,,,,,,"TEST CAFE",1111,"TESTER ONE",,,0.00,,CREDIT,CARD
+BALANCE-1004,14-03-2026,"14-03-2026 09:30:00.000",-10.00,CAD,"Converted 10.00 CAD to 7.50 USD",,27.66,CAD,USD,0.75000,,,,,,,,,0.25,7.50,DEBIT,CONVERSION
+TRANSFER-1003,12-03-2026,"12-03-2026 14:00:00.000",-50.00,CAD,"Sent money to TESTER TWO",,37.66,,,,,"TESTER TWO",,,,,,,0.00,,DEBIT,TRANSFER
+CARD-1002,10-03-2026,"10-03-2026 12:00:00.000",-12.34,CAD,"Card transaction at TEST CAFE",,87.66,,,,,,,"TEST CAFE",1111,"TESTER ONE",,,0.00,,DEBIT,CARD
+TRANSFER-1001,05-03-2026,"05-03-2026 08:00:00.000",100.00,CAD,"Received money from TESTER FUND",,100.00,,,,"TESTER FUND",,,,,,,,0.00,,CREDIT,DEPOSIT

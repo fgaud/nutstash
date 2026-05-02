@@ -51,6 +51,7 @@ use super::pdf_common::{
 };
 use super::{ImportError, ImportSummary, PendingInsert};
 use crate::account::AccountId;
+use crate::money::Currency;
 use crate::storage::StorageError;
 
 /// Read a CIBC credit-card PDF statement at `path` and insert its rows into
@@ -173,6 +174,7 @@ impl PdfRow {
             account_id,
             posted_at_rfc3339,
             amount: self.amount,
+            currency: Currency::Cad,
             description_raw: self.merchant.clone(),
             merchant: Some(self.merchant.clone()),
             memo,
