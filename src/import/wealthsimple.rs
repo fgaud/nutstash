@@ -27,13 +27,19 @@ pub struct WealthsimpleRow {
     pub row_type: RowType,
     pub details: String,
     pub amount: Decimal,
+    /// Disambiguates legitimate same-day repeats of an identical row (same
+    /// dates, type, details, amount). The export has no reference number,
+    /// so without this two such rows would collide on `source_row_hash`
+    /// and the second would be dropped as a duplicate. Assigned in CSV
+    /// order; see `src/import/cibc.rs` for the same pattern and rationale.
+    pub occurrence: u32,
 }
 
 /// Categorical event type a Wealthsimple row can carry. Declared as a
 /// closed enum so the parser fails loudly when a new category shows up
 /// (e.g. a future "Fee" or "Reversal") rather than quietly mapping it to
 /// whatever sign convention the caller last assumed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowType {
     Purchase,
     Payment,
@@ -86,7 +92,29 @@ pub fn parse_csv<R: Read>(reader: R) -> Result<Vec<WealthsimpleRow>, ImportError
         let row_num = i + 2; // 1-based + header
         out.push(normalize(raw, row_num)?);
     }
+    assign_occurrences(&mut out);
     Ok(out)
+}
+
+/// Stamp each row with an ascending `occurrence` index per
+/// `(transaction_date, posted_date, row_type, details, amount)` group.
+/// Singletons get `0` (and therefore a hash identical to the pre-feature
+/// formula — see `to_pending` below).
+fn assign_occurrences(rows: &mut [WealthsimpleRow]) {
+    use std::collections::HashMap;
+    let mut seen: HashMap<(Date, Date, RowType, String, Decimal), u32> = HashMap::new();
+    for r in rows.iter_mut() {
+        let key = (
+            r.transaction_date,
+            r.posted_date,
+            r.row_type,
+            r.details.clone(),
+            r.amount,
+        );
+        let slot = seen.entry(key).or_insert(0);
+        r.occurrence = *slot;
+        *slot += 1;
+    }
 }
 
 fn normalize(raw: RawWealthsimpleRow, row_num: usize) -> Result<WealthsimpleRow, ImportError> {
@@ -134,6 +162,7 @@ fn normalize(raw: RawWealthsimpleRow, row_num: usize) -> Result<WealthsimpleRow,
         row_type,
         details: raw.details.trim().to_string(),
         amount,
+        occurrence: 0,
     })
 }
 
@@ -153,6 +182,14 @@ impl WealthsimpleRow {
         h.update(self.details.as_bytes());
         h.update(b"|");
         h.update(self.amount.to_string().as_bytes());
+        // Only mix in `occurrence` when it's non-zero so hashes for the
+        // common case (no duplicates) stay identical to what was stored
+        // before this field existed — avoids churning every dedup key in
+        // existing databases.
+        if self.occurrence > 0 {
+            h.update(b"|");
+            h.update(self.occurrence.to_string().as_bytes());
+        }
         let hash = format!("{:x}", h.finalize());
 
         let posted_at_rfc3339 = format!("{}T00:00:00Z", self.posted_date);
@@ -285,6 +322,46 @@ mod tests {
         let mut diff = rows[0].clone();
         diff.row_type = RowType::Payment;
         assert_ne!(base, diff.to_pending(AccountId(1)).source_row_hash);
+    }
+
+    #[test]
+    fn repeated_same_day_rows_get_ascending_occurrence() {
+        // Two identical Purchase rows, same dates, details, and amount.
+        // Without `occurrence`, they'd share a hash and the second would
+        // be dropped as a duplicate.
+        let csv =
+            "\"transaction_date\",\"post_date\",\"type\",\"details\",\"amount\",\"currency\"\n\
+                   \"2026-03-15\",\"2026-03-16\",\"Purchase\",\"TEST CAFE\",\"4.50\",\"CAD\"\n\
+                   \"2026-03-15\",\"2026-03-16\",\"Purchase\",\"TEST CAFE\",\"4.50\",\"CAD\"\n\
+                   \"2026-03-16\",\"2026-03-17\",\"Purchase\",\"TEST CAFE\",\"4.50\",\"CAD\"\n";
+        let rows = parse_csv(csv.as_bytes()).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].occurrence, 0);
+        assert_eq!(rows[1].occurrence, 1);
+        // Different posted_date → different key → counter resets.
+        assert_eq!(rows[2].occurrence, 0);
+
+        let h0 = rows[0].to_pending(AccountId(1)).source_row_hash;
+        let h1 = rows[1].to_pending(AccountId(1)).source_row_hash;
+        let h2 = rows[2].to_pending(AccountId(1)).source_row_hash;
+        assert_ne!(h0, h1, "duplicate rows must not collide on hash");
+        assert_ne!(h0, h2);
+    }
+
+    #[test]
+    fn singleton_hash_matches_pre_occurrence_formula() {
+        // `occurrence == 0` must NOT enter the hash so rows already in a
+        // production DB keep matching after this field was added. Lock
+        // this against the pre-feature formula:
+        // sha256("2026-03-15|2026-03-16|Purchase|TEST CAFE|12.34").
+        let rows = parse_csv(FIXTURE.as_bytes()).unwrap();
+        assert_eq!(rows[0].occurrence, 0);
+        let got = rows[0].to_pending(AccountId(1)).source_row_hash;
+
+        let mut h = Sha256::new();
+        h.update(b"2026-03-15|2026-03-16|Purchase|TEST CAFE|12.34");
+        let expected = format!("{:x}", h.finalize());
+        assert_eq!(got, expected);
     }
 
     #[test]
