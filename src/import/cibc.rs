@@ -22,6 +22,13 @@ pub struct CibcRow {
     pub description: String,
     pub amount: Decimal,
     pub card_last4: String,
+    /// Disambiguates legitimate same-day repeats of an identical charge
+    /// (e.g. two `$5.24 PETROCAN` fills on the same day). The CSV has no
+    /// reference number, so without this two such rows would collide on
+    /// `source_row_hash` and the second would be skipped as a duplicate —
+    /// which later breaks PDF reconciliation because `csv_date_range` then
+    /// pre-skips both PDF counterparts. Assigned in CSV order.
+    pub occurrence: u32,
 }
 
 /// Headerless 5-column shape emitted by CIBC.
@@ -46,7 +53,29 @@ pub fn parse_csv<R: Read>(reader: R) -> Result<Vec<CibcRow>, ImportError> {
         let row_num = i + 1;
         out.push(normalize(raw, row_num)?);
     }
+    assign_occurrences(&mut out);
     Ok(out)
+}
+
+/// Count repeats of `(date, description, amount, card_last4)` and stamp
+/// each with an ascending `occurrence` index. Singletons get `0`, the
+/// second repeat gets `1`, etc. Only the repeat index enters the hash, so
+/// a row that has no duplicates keeps the same hash it had before this
+/// field existed.
+fn assign_occurrences(rows: &mut [CibcRow]) {
+    use std::collections::HashMap;
+    let mut seen: HashMap<(Date, String, Decimal, String), u32> = HashMap::new();
+    for r in rows.iter_mut() {
+        let key = (
+            r.date,
+            r.description.clone(),
+            r.amount,
+            r.card_last4.clone(),
+        );
+        let slot = seen.entry(key).or_insert(0);
+        r.occurrence = *slot;
+        *slot += 1;
+    }
 }
 
 fn normalize(raw: RawCibcRow, row_num: usize) -> Result<CibcRow, ImportError> {
@@ -70,6 +99,7 @@ fn normalize(raw: RawCibcRow, row_num: usize) -> Result<CibcRow, ImportError> {
         description: raw.description.trim().to_string(),
         amount,
         card_last4,
+        occurrence: 0,
     })
 }
 
@@ -86,6 +116,14 @@ impl CibcRow {
         h.update(self.amount.to_string().as_bytes());
         h.update(b"|");
         h.update(self.card_last4.as_bytes());
+        // Only mix in `occurrence` when it's non-zero so hashes for the
+        // common case (no duplicates) stay identical to what was stored
+        // before this field existed — avoids churning every dedup key in
+        // existing databases.
+        if self.occurrence > 0 {
+            h.update(b"|");
+            h.update(self.occurrence.to_string().as_bytes());
+        }
         let hash = format!("{:x}", h.finalize());
 
         let posted_at_rfc3339 = format!("{}T00:00:00Z", self.date);
@@ -206,6 +244,45 @@ mod tests {
         assert_eq!(last4("4500********3340").as_deref(), Some("3340"));
         assert_eq!(last4("3340").as_deref(), Some("3340"));
         assert_eq!(last4("***").as_deref(), None);
+    }
+
+    #[test]
+    fn repeated_same_day_rows_get_ascending_occurrence() {
+        // Two PETROCAN fills, same day, same amount, same card: without
+        // `occurrence` they'd share a hash and dedup would drop the second.
+        let csv = "\
+2019-08-26,\"TEST FUEL\",5.24,,4500********1111
+2019-08-26,\"TEST FUEL\",5.24,,4500********1111
+2019-08-27,\"TEST FUEL\",5.24,,4500********1111
+";
+        let rows = parse_csv(csv.as_bytes()).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].occurrence, 0);
+        assert_eq!(rows[1].occurrence, 1);
+        // Next day resets the counter — different key.
+        assert_eq!(rows[2].occurrence, 0);
+
+        let h0 = rows[0].to_pending(AccountId(1)).source_row_hash;
+        let h1 = rows[1].to_pending(AccountId(1)).source_row_hash;
+        let h2 = rows[2].to_pending(AccountId(1)).source_row_hash;
+        assert_ne!(h0, h1, "duplicate rows must not collide on hash");
+        assert_ne!(h0, h2);
+    }
+
+    #[test]
+    fn singleton_hash_is_stable_across_feature() {
+        // `occurrence == 0` must NOT enter the hash, so pre-existing rows
+        // keep matching after this field was added. Lock this by checking
+        // the hash against a known value computed from the pre-feature
+        // formula: sha256("2026-03-15|TEST CAFE VANCOUVER, BC|12.34|1111").
+        let rows = parse_csv(FIXTURE.as_bytes()).unwrap();
+        assert_eq!(rows[0].occurrence, 0);
+        let got = rows[0].to_pending(AccountId(1)).source_row_hash;
+
+        let mut h = Sha256::new();
+        h.update(b"2026-03-15|TEST CAFE VANCOUVER, BC|12.34|1111");
+        let expected = format!("{:x}", h.finalize());
+        assert_eq!(got, expected);
     }
 
     #[test]
