@@ -438,27 +438,50 @@ fn cleanup_merchant(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Strip trailing page-footer barcode markup like
-/// `*0302440102**0302440102*` that CIBC embeds on page breaks and that
-/// `pdf-extract` attaches to the last row on the page. The markup is a
-/// sequence of `*<digits>*` groups with no spaces in between. Returns the
-/// input with the trailing markup (and any immediately preceding spaces)
-/// removed.
+/// Strip trailing page-footer markup that CIBC embeds on page breaks and
+/// that `pdf-extract` attaches to the last row on the page. Two shapes
+/// show up across vintages:
+///
+/// - `*0302440102**0302440102*` (pre-2017) — sequence of `*<alnum>*`
+///   groups (uppercase letters + digits) with no spaces in between.
+/// - `*030296G000*` (2017+) — same shape, letter inside.
+/// - `-188-002958` (some 2018 FX continuations) — one or more `-<digits>`
+///   groups glued to the end of the line with no separator.
+///
+/// Returns the input with the trailing markup (and any immediately
+/// preceding spaces) removed.
 fn strip_trailing_barcode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut end = bytes.len();
+    // First peel off `*<alnum>*` barcode groups.
     loop {
-        // Walk back over one `*<digits>*` group, if present.
         if end == 0 || bytes[end - 1] != b'*' {
             break;
         }
         let mut i = end - 1;
-        while i > 0 && bytes[i - 1].is_ascii_digit() {
+        while i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1].is_ascii_uppercase()) {
             i -= 1;
         }
         if i == end - 1 || i == 0 || bytes[i - 1] != b'*' {
-            // Either no digits before the trailing `*`, or no opening `*`
+            // Either nothing between the asterisks, or no opening `*`
             // — not a barcode group.
+            break;
+        }
+        end = i - 1;
+    }
+    // Then peel off `-<digits>` reference groups (2018 FX shape). Must
+    // follow a digit so we don't swallow a negative amount (`-239.35`).
+    loop {
+        let mut i = end;
+        while i > 0 && bytes[i - 1].is_ascii_digit() {
+            i -= 1;
+        }
+        if i == end || i == 0 || bytes[i - 1] != b'-' {
+            break;
+        }
+        // Require the char before the `-` to be a digit, else we'd strip
+        // a signed amount like `TEST MERCHANT -24.45`.
+        if i < 2 || !bytes[i - 2].is_ascii_digit() {
             break;
         }
         end = i - 1;
@@ -716,6 +739,32 @@ Transactions from May 20 to June 19, 2018
         assert_eq!(
             strip_trailing_barcode("TEST MERCHANT 13.65*0302080200*"),
             "TEST MERCHANT 13.65"
+        );
+        // 2017+ CIBC PDFs embed a letter inside the barcode token:
+        // `29.09*030296G000**030296G000*`. The inner letter must not
+        // defeat the strip.
+        assert_eq!(
+            strip_trailing_barcode("TEST MERCHANT 29.09*030296G000**030296G000*"),
+            "TEST MERCHANT 29.09"
+        );
+        // 2018 FX-continuation variant trails a `-NNN-NNNNNN` reference
+        // glued to the amount — must be peeled back to the CAD amount.
+        assert_eq!(
+            strip_trailing_barcode(
+                "11.00 USD @ 1.351818182** Foreign Currency Transactions 14.87-188-002958"
+            ),
+            "11.00 USD @ 1.351818182** Foreign Currency Transactions 14.87"
+        );
+        // Both suffix shapes combined — barcode then reference, any order.
+        assert_eq!(
+            strip_trailing_barcode("TEST MERCHANT 24.45-188-002958*030296G000*"),
+            "TEST MERCHANT 24.45"
+        );
+        // A negative amount by itself must not be eaten: the `-` sign is
+        // not preceded by a digit, so the reference peeler leaves it alone.
+        assert_eq!(
+            strip_trailing_barcode("TEST MERCHANT -24.45"),
+            "TEST MERCHANT -24.45"
         );
         // No barcode → unchanged (aside from trailing whitespace trim).
         assert_eq!(
