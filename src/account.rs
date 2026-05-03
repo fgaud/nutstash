@@ -61,13 +61,13 @@ impl Institution {
         Currency::Cad
     }
 
-    /// Account kinds this institution actually issues. Today each maps to a
-    /// single kind — the slice shape leaves room for institutions that issue
-    /// multiple products without a UI change.
+    /// Account kinds this institution actually issues. CIBC issues both a
+    /// credit card and a chequing (cash) product, each with its own pair of
+    /// importers — so the slice carries more than one element for CIBC.
     pub fn supported_kinds(self) -> &'static [AccountKind] {
         match self {
             Institution::Rogers => &[AccountKind::CreditCard],
-            Institution::Cibc => &[AccountKind::CreditCard],
+            Institution::Cibc => &[AccountKind::CreditCard, AccountKind::Cash],
             Institution::Wealthsimple => &[AccountKind::CreditCard],
             Institution::Wise => &[AccountKind::Cash],
         }
@@ -79,17 +79,25 @@ impl Institution {
         matches!(self, Institution::Wise)
     }
 
-    /// Importers that can produce rows for this institution. The account-row
-    /// import dropdown uses this to hide options that can't plausibly belong
-    /// to the account — e.g. a Rogers account only exposes its CSV and PDF
-    /// sources. `auto` is handled separately by the caller because it's not
-    /// institution-scoped.
-    pub fn supported_importers(self) -> &'static [ImportKind] {
-        match self {
-            Institution::Rogers => &[ImportKind::RogersCsv, ImportKind::RogersPdf],
-            Institution::Cibc => &[ImportKind::CibcCsv, ImportKind::CibcPdf],
-            Institution::Wealthsimple => &[ImportKind::WealthsimpleCsv],
-            Institution::Wise => &[ImportKind::WiseCsv],
+    /// Importers that can produce rows for an account with this institution
+    /// and this kind. CIBC is the only institution today whose importer set
+    /// varies by kind — chequing has its own CSV and PDF parsers distinct
+    /// from the credit-card ones. For any (institution, kind) pair the
+    /// institution doesn't issue, the slice is empty.
+    pub fn supported_importers(self, kind: AccountKind) -> &'static [ImportKind] {
+        match (self, kind) {
+            (Institution::Rogers, AccountKind::CreditCard) => {
+                &[ImportKind::RogersCsv, ImportKind::RogersPdf]
+            }
+            (Institution::Cibc, AccountKind::CreditCard) => {
+                &[ImportKind::CibcCsv, ImportKind::CibcPdf]
+            }
+            (Institution::Cibc, AccountKind::Cash) => {
+                &[ImportKind::CibcChequingCsv, ImportKind::CibcChequingPdf]
+            }
+            (Institution::Wealthsimple, AccountKind::CreditCard) => &[ImportKind::WealthsimpleCsv],
+            (Institution::Wise, AccountKind::Cash) => &[ImportKind::WiseCsv],
+            _ => &[],
         }
     }
 }

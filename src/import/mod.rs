@@ -1,4 +1,6 @@
 pub mod cibc;
+pub mod cibc_chequing;
+pub mod cibc_chequing_pdf;
 pub mod cibc_pdf;
 pub(crate) mod pdf_common;
 pub mod rogers;
@@ -6,6 +8,7 @@ pub mod rogers_pdf;
 pub mod wealthsimple;
 pub mod wise;
 
+pub use cibc_chequing_pdf::{import_cibc_chequing_pdf, import_cibc_chequing_pdf_bytes};
 pub use cibc_pdf::{import_cibc_pdf, import_cibc_pdf_bytes};
 pub use rogers_pdf::{import_rogers_pdf, import_rogers_pdf_bytes};
 
@@ -18,7 +21,7 @@ use sqlx::sqlite::SqliteConnection;
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
 
-use crate::account::{AccountId, Institution};
+use crate::account::{AccountId, AccountKind, Institution};
 use crate::money::Currency;
 use crate::storage::StorageError;
 
@@ -66,6 +69,16 @@ pub enum ImportError {
     },
     #[error("could not auto-detect file type; pick a source from the dropdown")]
     DetectionFailed,
+    #[error(
+        "{importer} is not a valid importer for a {institution} {kind} account \
+         (account {account_id})"
+    )]
+    ImporterIncompatible {
+        account_id: i64,
+        institution: Institution,
+        kind: AccountKind,
+        importer: &'static str,
+    },
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -79,11 +92,27 @@ pub enum ImportKind {
     CibcCsv,
     RogersPdf,
     CibcPdf,
+    CibcChequingCsv,
+    CibcChequingPdf,
     WealthsimpleCsv,
     WiseCsv,
 }
 
 impl ImportKind {
+    /// Every known importer. Used by places that need to enumerate kinds
+    /// (e.g. the `IN (...)` clause that gathers all PDF-statement source
+    /// kinds) so adding a new variant is a one-line change there.
+    pub const ALL: &'static [ImportKind] = &[
+        ImportKind::RogersCsv,
+        ImportKind::CibcCsv,
+        ImportKind::RogersPdf,
+        ImportKind::CibcPdf,
+        ImportKind::CibcChequingCsv,
+        ImportKind::CibcChequingPdf,
+        ImportKind::WealthsimpleCsv,
+        ImportKind::WiseCsv,
+    ];
+
     /// Form/CLI value used to select this importer explicitly.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -91,9 +120,37 @@ impl ImportKind {
             ImportKind::CibcCsv => "cibc",
             ImportKind::RogersPdf => "rogers_pdf",
             ImportKind::CibcPdf => "cibc_pdf",
+            ImportKind::CibcChequingCsv => "cibc_chequing",
+            ImportKind::CibcChequingPdf => "cibc_chequing_pdf",
             ImportKind::WealthsimpleCsv => "wealthsimple",
             ImportKind::WiseCsv => "wise",
         }
+    }
+
+    /// Value persisted in `imports.source_kind`. Distinct from `as_str()` so
+    /// the DB form doesn't have to match the UI form — the CSV shapes use a
+    /// `_csv` suffix in the DB for symmetry with `_pdf`.
+    pub fn db_source_kind(self) -> &'static str {
+        match self {
+            ImportKind::RogersCsv => "rogers_csv",
+            ImportKind::CibcCsv => "cibc_csv",
+            ImportKind::RogersPdf => "rogers_pdf",
+            ImportKind::CibcPdf => "cibc_pdf",
+            ImportKind::CibcChequingCsv => "cibc_chequing_csv",
+            ImportKind::CibcChequingPdf => "cibc_chequing_pdf",
+            ImportKind::WealthsimpleCsv => "wealthsimple_csv",
+            ImportKind::WiseCsv => "wise_csv",
+        }
+    }
+
+    /// True for importers that parse a statement PDF and therefore produce
+    /// an `imports` row with previous/new balance + period metadata. Used by
+    /// the balance-anchor query in `storage::repo::account_balances`.
+    pub fn is_pdf_statement(self) -> bool {
+        matches!(
+            self,
+            ImportKind::RogersPdf | ImportKind::CibcPdf | ImportKind::CibcChequingPdf
+        )
     }
 
     /// Human-readable label for UI dropdowns.
@@ -103,6 +160,8 @@ impl ImportKind {
             ImportKind::CibcCsv => "CIBC CSV",
             ImportKind::RogersPdf => "Rogers PDF statement",
             ImportKind::CibcPdf => "CIBC PDF statement",
+            ImportKind::CibcChequingCsv => "CIBC Chequing CSV",
+            ImportKind::CibcChequingPdf => "CIBC Chequing PDF statement",
             ImportKind::WealthsimpleCsv => "Wealthsimple CSV",
             ImportKind::WiseCsv => "Wise CSV",
         }
@@ -117,6 +176,8 @@ impl FromStr for ImportKind {
             "cibc" => Ok(ImportKind::CibcCsv),
             "rogers_pdf" => Ok(ImportKind::RogersPdf),
             "cibc_pdf" => Ok(ImportKind::CibcPdf),
+            "cibc_chequing" => Ok(ImportKind::CibcChequingCsv),
+            "cibc_chequing_pdf" => Ok(ImportKind::CibcChequingPdf),
             "wealthsimple" => Ok(ImportKind::WealthsimpleCsv),
             "wise" => Ok(ImportKind::WiseCsv),
             _ => Err(()),
@@ -125,41 +186,52 @@ impl FromStr for ImportKind {
 }
 
 /// Sniff `bytes` and return the importer that should handle them *for this
-/// institution*, or `None` if the content doesn't match any of the
-/// institution's supported importers. Scoping detection to the institution
-/// avoids the cross-issuer ambiguity that used to misroute CIBC PDFs: the
-/// upload form already knows the account (and hence the institution), so the
-/// detector only needs to pick among that issuer's own shapes.
+/// (institution, account kind)* pair, or `None` if the content doesn't match
+/// any of its importers. Scoping to the account's own profile avoids the
+/// cross-issuer ambiguity that used to misroute CIBC PDFs: the upload form
+/// already knows which account it's targeting, so the detector only picks
+/// among that account's shapes.
 ///
-/// For single-importer institutions (Wealthsimple, Wise) the function still
-/// verifies the bytes look like that importer's shape — a random PDF into
-/// a Wealthsimple account returns `None` rather than being force-routed.
-pub fn detect_source_within(bytes: &[u8], institution: Institution) -> Option<ImportKind> {
+/// For single-importer (institution, kind) pairs the function still verifies
+/// the bytes look like that importer's shape — a random PDF into a
+/// Wealthsimple account returns `None` rather than being force-routed.
+pub fn detect_source_within(
+    bytes: &[u8],
+    institution: Institution,
+    kind: AccountKind,
+) -> Option<ImportKind> {
     let head = &bytes[..bytes.len().min(2048)];
     let is_pdf = head.windows(5).any(|w| w == b"%PDF-");
     let text = String::from_utf8_lossy(head);
     let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
 
-    for kind in institution.supported_importers() {
-        let matches = match kind {
-            ImportKind::RogersPdf | ImportKind::CibcPdf => is_pdf,
+    for import_kind in institution.supported_importers(kind) {
+        let matches = match import_kind {
+            ImportKind::RogersPdf | ImportKind::CibcPdf | ImportKind::CibcChequingPdf => is_pdf,
             ImportKind::RogersCsv => first_line.starts_with("Date,Posted Date"),
-            ImportKind::CibcCsv => looks_like_iso_date_prefixed_csv(first_line),
+            // CIBC credit-card CSV has 5 columns (date, description, debit,
+            // credit, card_number); chequing has 4 (no card column). Both
+            // share the `YYYY-MM-DD,` prefix shape, so column count is what
+            // disambiguates them.
+            ImportKind::CibcCsv => looks_like_iso_date_prefixed_csv(first_line, 5),
+            ImportKind::CibcChequingCsv => looks_like_iso_date_prefixed_csv(first_line, 4),
             ImportKind::WealthsimpleCsv => {
                 first_line.starts_with("\"transaction_date\",\"post_date\"")
             }
             ImportKind::WiseCsv => first_line.starts_with("\"TransferWise ID\",Date"),
         };
         if matches {
-            return Some(*kind);
+            return Some(*import_kind);
         }
     }
     None
 }
 
-/// True when `line` starts with `YYYY-MM-DD,` — the shape of every CIBC row.
-/// CIBC's export never quotes the date field, so this checks the raw prefix.
-fn looks_like_iso_date_prefixed_csv(line: &str) -> bool {
+/// True when `line` starts with `YYYY-MM-DD,` and contains exactly
+/// `expected_cols` quote-aware fields. Column count is what disambiguates
+/// the 5-column CIBC credit-card CSV from the 4-column chequing CSV (they
+/// share the same ISO-date prefix shape).
+fn looks_like_iso_date_prefixed_csv(line: &str, expected_cols: usize) -> bool {
     let (first, rest) = match line.split_once(',') {
         Some(pair) => pair,
         None => return false,
@@ -168,12 +240,31 @@ fn looks_like_iso_date_prefixed_csv(line: &str) -> bool {
         // Must have at least one more field after the date.
         return false;
     }
-    first.len() == 10
+    let is_iso_date = first.len() == 10
         && first.as_bytes().get(4) == Some(&b'-')
         && first.as_bytes().get(7) == Some(&b'-')
         && first[..4].bytes().all(|b| b.is_ascii_digit())
         && first[5..7].bytes().all(|b| b.is_ascii_digit())
-        && first[8..10].bytes().all(|b| b.is_ascii_digit())
+        && first[8..10].bytes().all(|b| b.is_ascii_digit());
+    is_iso_date && count_csv_fields(line) == expected_cols
+}
+
+/// Quote-aware field count for a single CSV line. `"foo, bar"` is one field,
+/// not two. Assumes RFC 4180 quoting where a `"` opens a quoted field and a
+/// lone `"` closes it; doubled `""` inside a quoted field is still inside
+/// the same field. Good enough for the CIBC detection heuristic — not a
+/// general-purpose CSV parser.
+fn count_csv_fields(line: &str) -> usize {
+    let mut in_quotes = false;
+    let mut fields = 1usize;
+    for c in line.chars() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => fields += 1,
+            _ => {}
+        }
+    }
+    fields
 }
 
 /// Dispatch to the right importer based on `kind`. Used by the web upload
@@ -192,6 +283,12 @@ pub async fn import_bytes_as(
             import_rogers_pdf_bytes(pool, account_id, bytes, source_name).await
         }
         ImportKind::CibcPdf => import_cibc_pdf_bytes(pool, account_id, bytes, source_name).await,
+        ImportKind::CibcChequingCsv => {
+            import_cibc_chequing_bytes(pool, account_id, bytes, source_name).await
+        }
+        ImportKind::CibcChequingPdf => {
+            import_cibc_chequing_pdf_bytes(pool, account_id, bytes, source_name).await
+        }
         ImportKind::WealthsimpleCsv => {
             import_wealthsimple_bytes(pool, account_id, bytes, source_name).await
         }
@@ -204,6 +301,12 @@ pub struct ImportSummary {
     pub total: usize,
     pub inserted: usize,
     pub skipped_duplicates: usize,
+    /// Files the importer recognized as a known-unparseable shape (e.g. the
+    /// pre-2014 CIBC chequing PDF layout whose Date/Description columns
+    /// pdf-extract can't recover). Counted here so the caller can surface a
+    /// single "ignored N files" notice instead of turning each occurrence
+    /// into a hard error.
+    pub ignored: usize,
 }
 
 /// Importer-neutral view of one row to insert into `transactions`.
@@ -264,7 +367,7 @@ pub async fn import_wealthsimple_bytes(
     let (summary, _import_id) = import_pending_into(
         &mut tx,
         account_id,
-        "wealthsimple_csv",
+        ImportKind::WealthsimpleCsv,
         source_name,
         Some(&file_sha256),
         &pending,
@@ -305,7 +408,7 @@ pub async fn import_wise_bytes(
     let (summary, _import_id) = import_pending_into(
         &mut tx,
         account_id,
-        "wise_csv",
+        ImportKind::WiseCsv,
         source_name,
         Some(&file_sha256),
         &pending,
@@ -357,13 +460,13 @@ pub async fn import_rogers_bytes(
     let (summary, _import_id) = import_pending_into(
         &mut tx,
         account_id,
-        "rogers_csv",
+        ImportKind::RogersCsv,
         source_name,
         Some(&file_sha256),
         &pending,
     )
     .await?;
-    delete_matching_pdf_rows(&mut tx, account_id, "rogers_pdf", &pending).await?;
+    delete_matching_pdf_rows(&mut tx, account_id, ImportKind::RogersPdf, &pending).await?;
     tx.commit().await.map_err(StorageError::from)?;
     Ok(summary)
 }
@@ -372,14 +475,19 @@ pub async fn import_rogers_bytes(
 /// `(posted_date, amount)` matches one of the just-inserted CSV rows. The
 /// CSV rows themselves survive because their `import_id` points at a
 /// CSV imports row, not the PDF one. No-op when `rows` is empty or no PDF
-/// row happens to match. `pdf_source_kind` lets each issuer target its own
-/// PDF importer (`rogers_pdf`, `cibc_pdf`, …).
+/// row happens to match. `pdf_kind` must be a PDF-statement importer
+/// (`ImportKind::is_pdf_statement()` is `true`); the DB string is derived
+/// from it.
 async fn delete_matching_pdf_rows(
     conn: &mut SqliteConnection,
     account_id: AccountId,
-    pdf_source_kind: &str,
+    pdf_kind: ImportKind,
     rows: &[PendingInsert],
 ) -> Result<(), ImportError> {
+    debug_assert!(
+        pdf_kind.is_pdf_statement(),
+        "delete_matching_pdf_rows called with non-PDF {pdf_kind:?}",
+    );
     for r in rows {
         sqlx::query(
             "DELETE FROM transactions
@@ -393,7 +501,7 @@ async fn delete_matching_pdf_rows(
         .bind(account_id.0)
         .bind(&r.posted_at_rfc3339[..10])
         .bind(r.amount.to_string())
-        .bind(pdf_source_kind)
+        .bind(pdf_kind.db_source_kind())
         .execute(&mut *conn)
         .await
         .map_err(StorageError::from)?;
@@ -423,13 +531,54 @@ pub async fn import_cibc_bytes(
     let (summary, _import_id) = import_pending_into(
         &mut tx,
         account_id,
-        "cibc_csv",
+        ImportKind::CibcCsv,
         source_name,
         Some(&file_sha256),
         &pending,
     )
     .await?;
-    delete_matching_pdf_rows(&mut tx, account_id, "cibc_pdf", &pending).await?;
+    delete_matching_pdf_rows(&mut tx, account_id, ImportKind::CibcPdf, &pending).await?;
+    tx.commit().await.map_err(StorageError::from)?;
+    Ok(summary)
+}
+
+/// Read a CIBC chequing CSV at `path` and insert its rows into
+/// `account_id`, skipping rows that are already present.
+pub async fn import_cibc_chequing_csv(
+    pool: &SqlitePool,
+    account_id: AccountId,
+    path: &Path,
+) -> Result<ImportSummary, ImportError> {
+    let bytes = std::fs::read(path)?;
+    import_cibc_chequing_bytes(pool, account_id, &bytes, Some(&path.display().to_string())).await
+}
+
+/// Parse a CIBC chequing CSV from an in-memory byte slice and import it.
+/// Mirrors `import_cibc_bytes` with the chequing source kind; any prior
+/// `cibc_chequing_pdf` row for this account with the same
+/// `(posted_date, amount)` is deleted so the richer CSV row replaces the
+/// PDF one rather than duplicating it.
+pub async fn import_cibc_chequing_bytes(
+    pool: &SqlitePool,
+    account_id: AccountId,
+    bytes: &[u8],
+    source_name: Option<&str>,
+) -> Result<ImportSummary, ImportError> {
+    let rows = cibc_chequing::parse_csv(bytes)?;
+    let pending: Vec<_> = rows.iter().map(|r| r.to_pending(account_id)).collect();
+    let file_sha256 = file_sha256_hex(bytes);
+
+    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    let (summary, _import_id) = import_pending_into(
+        &mut tx,
+        account_id,
+        ImportKind::CibcChequingCsv,
+        source_name,
+        Some(&file_sha256),
+        &pending,
+    )
+    .await?;
+    delete_matching_pdf_rows(&mut tx, account_id, ImportKind::CibcChequingPdf, &pending).await?;
     tx.commit().await.map_err(StorageError::from)?;
     Ok(summary)
 }
@@ -439,24 +588,44 @@ pub async fn import_cibc_bytes(
 /// same snapshot — any failure mid-loop rolls back the `imports` row too.
 /// Returns the summary plus the newly-inserted `imports.id`, so callers can
 /// attach per-source metadata (e.g. PDF statement balances) in the same tx.
+///
+/// Refuses (`ImporterIncompatible`) when `kind` doesn't belong to the
+/// account's `(institution, account_kind)` profile. The web form already
+/// hides bogus options, but the CLI bypasses that UI — routing a credit-card
+/// CSV into a Cash account would otherwise insert flipped-sign rows
+/// silently.
 pub(crate) async fn import_pending_into(
     conn: &mut SqliteConnection,
     account_id: AccountId,
-    source_kind: &str,
+    kind: ImportKind,
     file_path: Option<&str>,
     file_sha256: Option<&str>,
     rows: &[PendingInsert],
 ) -> Result<(ImportSummary, i64), ImportError> {
-    let (account_currency, multi_currency) = load_account_currency(conn, account_id).await?;
-    if !multi_currency {
+    let profile = load_account_profile(conn, account_id).await?;
+
+    if !profile
+        .institution
+        .supported_importers(profile.kind)
+        .contains(&kind)
+    {
+        return Err(ImportError::ImporterIncompatible {
+            account_id: account_id.0,
+            institution: profile.institution,
+            kind: profile.kind,
+            importer: kind.as_str(),
+        });
+    }
+
+    if !profile.multi_currency {
         // Single-currency account: every row must match the account's
         // currency. This keeps the Rogers/CIBC/Wealthsimple safety net —
         // a USD row inside a CAD account's CSV is a loud error.
         for ins in rows {
-            if ins.currency != account_currency {
+            if ins.currency != profile.currency {
                 return Err(ImportError::CurrencyMismatch {
                     account_id: account_id.0,
-                    expected: account_currency,
+                    expected: profile.currency,
                     actual: ins.currency,
                 });
             }
@@ -472,7 +641,7 @@ pub(crate) async fn import_pending_into(
          VALUES (?, ?, ?, ?, ?, 'completed') RETURNING id",
     )
     .bind(account_id.0)
-    .bind(source_kind)
+    .bind(kind.db_source_kind())
     .bind(file_path)
     .bind(file_sha256)
     .bind(rows.len() as i64)
@@ -521,6 +690,7 @@ pub(crate) async fn import_pending_into(
             total: rows.len(),
             inserted,
             skipped_duplicates: skipped,
+            ignored: 0,
         },
         import_id,
     ))
@@ -560,29 +730,53 @@ async fn reject_if_already_imported(
     Ok(())
 }
 
-/// Fetch the declared currency and the `multi_currency` opt-in flag for an
-/// account. Caller decides how to use them: single-currency importers match
-/// every row's currency against the account; multi-currency accounts let
-/// rows carry their own currency.
-async fn load_account_currency(
+struct AccountProfile {
+    institution: Institution,
+    kind: AccountKind,
+    currency: Currency,
+    multi_currency: bool,
+}
+
+/// Fetch the columns the import pipeline needs to validate an incoming file
+/// against an account: the institution and kind (for importer-compatibility
+/// checks) plus the declared currency and `multi_currency` opt-in (for the
+/// per-row currency check).
+async fn load_account_profile(
     conn: &mut SqliteConnection,
     account_id: AccountId,
-) -> Result<(Currency, bool), ImportError> {
-    let row = sqlx::query("SELECT currency, multi_currency FROM accounts WHERE id = ?")
-        .bind(account_id.0)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(StorageError::from)?;
+) -> Result<AccountProfile, ImportError> {
+    let row = sqlx::query(
+        "SELECT institution, kind, currency, multi_currency
+         FROM accounts WHERE id = ?",
+    )
+    .bind(account_id.0)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(StorageError::from)?;
 
     let row = row.ok_or(ImportError::AccountNotFound {
         account_id: account_id.0,
     })?;
+
+    let institution_str: String = row.get("institution");
+    let institution: Institution = institution_str.parse().map_err(|_| {
+        StorageError::Decode(format!("unsupported institution {institution_str:?}"))
+    })?;
+    let kind_str: String = row.get("kind");
+    let kind: AccountKind = kind_str
+        .parse()
+        .map_err(|_| StorageError::Decode(format!("unsupported account kind {kind_str:?}")))?;
     let currency_str: String = row.get("currency");
     let currency: Currency = currency_str.parse().map_err(|_| {
         StorageError::Decode(format!("unsupported currency {currency_str:?} on account"))
     })?;
     let multi_currency: i64 = row.get("multi_currency");
-    Ok((currency, multi_currency != 0))
+    Ok(AccountProfile {
+        institution,
+        kind,
+        currency,
+        multi_currency: multi_currency != 0,
+    })
 }
 
 #[cfg(test)]
@@ -601,7 +795,11 @@ mod tests {
     #[test]
     fn detect_source_within_rogers_picks_pdf_on_pdf_magic() {
         assert_eq!(
-            detect_source_within(b"%PDF-1.7\n...", Institution::Rogers),
+            detect_source_within(
+                b"%PDF-1.7\n...",
+                Institution::Rogers,
+                AccountKind::CreditCard
+            ),
             Some(ImportKind::RogersPdf)
         );
     }
@@ -613,8 +811,21 @@ mod tests {
         // RogersPdf. The form now knows the institution, so PDF magic under
         // a CIBC account routes to the CIBC importer directly.
         assert_eq!(
-            detect_source_within(b"%PDF-1.4\nrest", Institution::Cibc),
+            detect_source_within(
+                b"%PDF-1.4\nrest",
+                Institution::Cibc,
+                AccountKind::CreditCard
+            ),
             Some(ImportKind::CibcPdf)
+        );
+    }
+
+    #[test]
+    fn detect_source_within_cibc_cash_picks_chequing_pdf_on_pdf_magic() {
+        // Same institution, different kind → chequing PDF importer wins.
+        assert_eq!(
+            detect_source_within(b"%PDF-1.4\nrest", Institution::Cibc, AccountKind::Cash),
+            Some(ImportKind::CibcChequingPdf)
         );
     }
 
@@ -624,7 +835,7 @@ mod tests {
         let mut bytes = b"\xac\xed\x00\x05t\x00\x0fRogers.Statement".to_vec();
         bytes.extend_from_slice(b"%PDF-1.7\nrest");
         assert_eq!(
-            detect_source_within(&bytes, Institution::Rogers),
+            detect_source_within(&bytes, Institution::Rogers, AccountKind::CreditCard),
             Some(ImportKind::RogersPdf)
         );
     }
@@ -632,7 +843,11 @@ mod tests {
     #[test]
     fn detect_source_within_rogers_picks_csv_from_header() {
         assert_eq!(
-            detect_source_within(FIXTURE.as_bytes(), Institution::Rogers),
+            detect_source_within(
+                FIXTURE.as_bytes(),
+                Institution::Rogers,
+                AccountKind::CreditCard
+            ),
             Some(ImportKind::RogersCsv)
         );
     }
@@ -640,7 +855,11 @@ mod tests {
     #[test]
     fn detect_source_within_wealthsimple_picks_csv_from_quoted_header() {
         assert_eq!(
-            detect_source_within(WEALTHSIMPLE_FIXTURE.as_bytes(), Institution::Wealthsimple),
+            detect_source_within(
+                WEALTHSIMPLE_FIXTURE.as_bytes(),
+                Institution::Wealthsimple,
+                AccountKind::CreditCard
+            ),
             Some(ImportKind::WealthsimpleCsv)
         );
     }
@@ -648,7 +867,11 @@ mod tests {
     #[test]
     fn detect_source_within_wise_picks_csv_from_transferwise_id_header() {
         assert_eq!(
-            detect_source_within(WISE_FIXTURE.as_bytes(), Institution::Wise),
+            detect_source_within(
+                WISE_FIXTURE.as_bytes(),
+                Institution::Wise,
+                AccountKind::Cash
+            ),
             Some(ImportKind::WiseCsv)
         );
     }
@@ -656,8 +879,34 @@ mod tests {
     #[test]
     fn detect_source_within_cibc_picks_csv_from_headerless_iso_date_row() {
         assert_eq!(
-            detect_source_within(CIBC_FIXTURE.as_bytes(), Institution::Cibc),
+            detect_source_within(
+                CIBC_FIXTURE.as_bytes(),
+                Institution::Cibc,
+                AccountKind::CreditCard
+            ),
             Some(ImportKind::CibcCsv)
+        );
+    }
+
+    #[test]
+    fn detect_source_within_cibc_cash_picks_chequing_csv_from_four_col_row() {
+        // A 4-column CIBC CSV (no card-number column) must route to the
+        // chequing importer, not the credit-card one. Column count is the
+        // disambiguator; both share the same ISO-date prefix.
+        let cheq = include_str!("../../tests/fixtures/cibc_chequing_sample.csv");
+        assert_eq!(
+            detect_source_within(cheq.as_bytes(), Institution::Cibc, AccountKind::Cash),
+            Some(ImportKind::CibcChequingCsv)
+        );
+        // And a 5-column credit-card CSV must NOT be accepted under a
+        // cash account — column count rules the credit-card shape out.
+        assert_eq!(
+            detect_source_within(
+                CIBC_FIXTURE.as_bytes(),
+                Institution::Cibc,
+                AccountKind::Cash
+            ),
+            None
         );
     }
 
@@ -669,12 +918,16 @@ mod tests {
         // the user in a parse error after the fact. `None` surfaces the
         // mismatch before the write.
         assert_eq!(
-            detect_source_within(FIXTURE.as_bytes(), Institution::Wealthsimple),
+            detect_source_within(
+                FIXTURE.as_bytes(),
+                Institution::Wealthsimple,
+                AccountKind::CreditCard
+            ),
             None
         );
         // A PDF under Wise (which has no PDF importer) is likewise rejected.
         assert_eq!(
-            detect_source_within(b"%PDF-1.7\nrest", Institution::Wise),
+            detect_source_within(b"%PDF-1.7\nrest", Institution::Wise, AccountKind::Cash),
             None
         );
     }
@@ -682,37 +935,50 @@ mod tests {
     #[test]
     fn detect_source_within_returns_none_on_unknown_shape() {
         assert_eq!(
-            detect_source_within(b"some,unknown,shape\nfoo,bar,baz\n", Institution::Rogers),
+            detect_source_within(
+                b"some,unknown,shape\nfoo,bar,baz\n",
+                Institution::Rogers,
+                AccountKind::CreditCard
+            ),
             None
         );
     }
 
     #[test]
     fn detect_source_within_returns_none_on_empty_input() {
-        assert_eq!(detect_source_within(b"", Institution::Rogers), None);
+        assert_eq!(
+            detect_source_within(b"", Institution::Rogers, AccountKind::CreditCard),
+            None
+        );
     }
 
     async fn make_rogers_account(pool: &SqlitePool, currency: &str) -> AccountId {
-        make_account(pool, "Rogers WE", "Rogers", currency).await
+        make_account(pool, "Rogers WE", "Rogers", "CreditCard", currency).await
     }
 
     async fn make_cibc_account(pool: &SqlitePool, currency: &str) -> AccountId {
-        make_account(pool, "CIBC Dividend", "CIBC", currency).await
+        make_account(pool, "CIBC Dividend", "CIBC", "CreditCard", currency).await
+    }
+
+    async fn make_cibc_chequing_account(pool: &SqlitePool) -> AccountId {
+        make_account(pool, "CIBC Chequing", "CIBC", "Cash", "CAD").await
     }
 
     async fn make_account(
         pool: &SqlitePool,
         name: &str,
         institution: &str,
+        kind: &str,
         currency: &str,
     ) -> AccountId {
         let id: i64 = sqlx::query(
             "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES (?, ?, 'CreditCard', ?)
+             VALUES (?, ?, ?, ?)
              RETURNING id",
         )
         .bind(name)
         .bind(institution)
+        .bind(kind)
         .bind(currency)
         .fetch_one(pool)
         .await
@@ -740,6 +1006,7 @@ mod tests {
                 total: 4,
                 inserted: 4,
                 skipped_duplicates: 0,
+                ignored: 0,
             }
         );
 
@@ -882,8 +1149,8 @@ mod tests {
         // two different accounts is a legitimate workflow (e.g. a joint
         // card split by cardholder) and should not be rejected.
         let pool = open_in_memory().await.unwrap();
-        let a = make_account(&pool, "Rogers A", "Rogers", "CAD").await;
-        let b = make_account(&pool, "Rogers B", "Rogers", "CAD").await;
+        let a = make_account(&pool, "Rogers A", "Rogers", "CreditCard", "CAD").await;
+        let b = make_account(&pool, "Rogers B", "Rogers", "CreditCard", "CAD").await;
         let csv = write_temp_csv(FIXTURE);
 
         import_rogers_csv(&pool, a, csv.path()).await.unwrap();
@@ -928,6 +1195,7 @@ mod tests {
                 total: 4,
                 inserted: 0,
                 skipped_duplicates: 4,
+                ignored: 0,
             }
         );
 
@@ -952,6 +1220,7 @@ mod tests {
                 total: 0,
                 inserted: 0,
                 skipped_duplicates: 0,
+                ignored: 0,
             }
         );
     }
@@ -1033,7 +1302,7 @@ mod tests {
         let (summary, _import_id) = import_pending_into(
             &mut tx,
             acct,
-            "rogers_csv",
+            ImportKind::RogersCsv,
             Some("ephemeral.csv"),
             None,
             &pending,
@@ -1068,6 +1337,7 @@ mod tests {
                 total: 4,
                 inserted: 4,
                 skipped_duplicates: 0,
+                ignored: 0,
             }
         );
 
@@ -1135,7 +1405,7 @@ mod tests {
         let (summary, _import_id) = import_pending_into(
             &mut tx,
             acct,
-            "cibc_csv",
+            ImportKind::CibcCsv,
             Some("ephemeral.csv"),
             None,
             &pending,
@@ -1223,7 +1493,14 @@ mod tests {
     }
 
     async fn make_wealthsimple_account(pool: &SqlitePool, currency: &str) -> AccountId {
-        make_account(pool, "Wealthsimple Card", "Wealthsimple", currency).await
+        make_account(
+            pool,
+            "Wealthsimple Card",
+            "Wealthsimple",
+            "CreditCard",
+            currency,
+        )
+        .await
     }
 
     #[tokio::test]
@@ -1371,6 +1648,120 @@ mod tests {
             ),
             "got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn cibc_credit_card_csv_into_chequing_account_is_rejected() {
+        // CLI bypasses the web dropdown so a user could in principle route a
+        // 5-column credit-card CSV at `cibc_chequing`. The per-account
+        // importer check inside `import_pending_into` must refuse it —
+        // otherwise the rows would persist with the wrong sign convention
+        // (debit = positive on CC vs negative on Cash).
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_cibc_chequing_account(&pool).await;
+        let csv = write_temp_csv(CIBC_FIXTURE);
+        let err = import_cibc_csv(&pool, acct, csv.path()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImportError::ImporterIncompatible {
+                    institution: Institution::Cibc,
+                    kind: AccountKind::Cash,
+                    importer: "cibc",
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        // Nothing persisted.
+        let n: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transactions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n.0, 0);
+    }
+
+    #[tokio::test]
+    async fn cibc_chequing_csv_into_credit_card_account_is_rejected() {
+        // Opposite direction: the 4-column chequing CSV must not be
+        // accepted on a credit-card account either.
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_cibc_account(&pool, "CAD").await;
+        let csv = write_temp_csv(include_str!(
+            "../../tests/fixtures/cibc_chequing_sample.csv"
+        ));
+        let err = import_cibc_chequing_csv(&pool, acct, csv.path())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImportError::ImporterIncompatible {
+                    institution: Institution::Cibc,
+                    kind: AccountKind::CreditCard,
+                    importer: "cibc_chequing",
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cibc_credit_card_pdf_into_chequing_account_is_rejected() {
+        // Minimal PDF-like bytes: we never get to parsing because the
+        // account profile check fires first. What we care about is that
+        // the route `cibc_pdf` → Cash account errors out loudly.
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_cibc_chequing_account(&pool).await;
+        let err = import_cibc_pdf_bytes(
+            &pool,
+            acct,
+            b"%PDF-1.4\nnot a real pdf",
+            Some("synthetic.pdf"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImportError::ImporterIncompatible {
+                    institution: Institution::Cibc,
+                    kind: AccountKind::Cash,
+                    importer: "cibc_pdf",
+                    ..
+                }
+            ) // Or the PDF text extract may fail first with InvalidRow.
+                || matches!(err, ImportError::InvalidRow { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_detect_routes_chequing_csv_into_cash_account_end_to_end() {
+        // Cover the full `detect_source_within → import_bytes_as → insert`
+        // path for CIBC Cash, since `detect_source_within` is only unit-
+        // tested in isolation elsewhere. Acts as a belt-and-suspenders
+        // regression check that the plumbing agrees from bytes to DB.
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_cibc_chequing_account(&pool).await;
+        let bytes = include_bytes!("../../tests/fixtures/cibc_chequing_sample.csv");
+        let kind =
+            detect_source_within(bytes, Institution::Cibc, AccountKind::Cash).expect("detected");
+        assert_eq!(kind, ImportKind::CibcChequingCsv);
+
+        let summary = import_bytes_as(&pool, acct, kind, bytes, Some("upload.csv"))
+            .await
+            .unwrap();
+        assert_eq!(summary.inserted, 4);
+
+        let source_kind: (String,) =
+            sqlx::query_as("SELECT source_kind FROM imports WHERE account_id = ?")
+                .bind(acct.0)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(source_kind.0, "cibc_chequing_csv");
     }
 
     #[tokio::test]

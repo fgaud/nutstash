@@ -109,7 +109,7 @@ async fn import_parsed_statement(
     let (mut summary, import_id) = super::import_pending_into(
         &mut tx,
         account_id,
-        "cibc_pdf",
+        super::ImportKind::CibcPdf,
         source_name,
         Some(file_sha256),
         &pending,

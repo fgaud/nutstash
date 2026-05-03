@@ -107,21 +107,34 @@ pub async fn account_balances(
     // `period_start` is stored as `YYYY-MM-DD` (Rust `Date::to_string()`),
     // so lexicographic comparison equals chronological order. If the
     // format ever changes, parse into `Date` before comparing.
-    let anchor_rows = sqlx::query(
+    // Enumerate PDF-statement source kinds from the enum so adding a new
+    // importer (e.g. Wealthsimple PDF someday) automatically extends the
+    // anchor set without a second edit here. `?,?,?` placeholders are built
+    // from `ImportKind::ALL` and each value bound below.
+    let pdf_kinds: Vec<&'static str> = crate::import::ImportKind::ALL
+        .iter()
+        .filter(|k| k.is_pdf_statement())
+        .map(|k| k.db_source_kind())
+        .collect();
+    let placeholders = vec!["?"; pdf_kinds.len()].join(",");
+    let anchor_sql = format!(
         "SELECT DISTINCT t.account_id,
                 i.previous_balance AS prev,
                 i.period_start     AS start_date
          FROM imports i
          JOIN transactions t ON t.import_id = i.id
          JOIN accounts     a ON a.id = t.account_id
-         WHERE i.source_kind IN ('rogers_pdf', 'cibc_pdf')
+         WHERE i.source_kind IN ({placeholders})
            AND i.previous_balance IS NOT NULL
            AND i.period_start     IS NOT NULL
            AND t.currency = a.currency
-           AND a.multi_currency = 0",
-    )
-    .fetch_all(pool)
-    .await?;
+           AND a.multi_currency = 0"
+    );
+    let mut q = sqlx::query(&anchor_sql);
+    for k in &pdf_kinds {
+        q = q.bind(*k);
+    }
+    let anchor_rows = q.fetch_all(pool).await?;
 
     let mut anchors: HashMap<i64, (Decimal, String)> = HashMap::new();
     for row in anchor_rows {

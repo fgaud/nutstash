@@ -41,6 +41,7 @@ fn import_accept_for(importers: &[ImportKind]) -> String {
         match k {
             ImportKind::RogersCsv
             | ImportKind::CibcCsv
+            | ImportKind::CibcChequingCsv
             | ImportKind::WealthsimpleCsv
             | ImportKind::WiseCsv => {
                 if !parts.contains(&".csv") {
@@ -48,7 +49,7 @@ fn import_accept_for(importers: &[ImportKind]) -> String {
                     parts.push("text/csv");
                 }
             }
-            ImportKind::RogersPdf | ImportKind::CibcPdf => {
+            ImportKind::RogersPdf | ImportKind::CibcPdf | ImportKind::CibcChequingPdf => {
                 if !parts.contains(&".pdf") {
                     parts.push(".pdf");
                     parts.push("application/pdf");
@@ -112,6 +113,7 @@ pub struct AccountsFlash {
     pub total: Option<usize>,
     pub inserted: Option<usize>,
     pub skipped: Option<usize>,
+    pub ignored: Option<usize>,
     pub error: Option<String>,
 }
 
@@ -144,6 +146,12 @@ pub async fn accounts_page(
                     (flash.total.unwrap_or(0)) " row(s), "
                     (flash.inserted.unwrap_or(0)) " new, "
                     (flash.skipped.unwrap_or(0)) " duplicates."
+                }
+            }
+            @if let Some(n) = flash.ignored.filter(|n| *n > 0) {
+                p.flash.warning {
+                    "Ignored " (n) " old statement(s) in a format the importer "
+                    "can't read."
                 }
             }
             @if accounts.is_empty() {
@@ -405,17 +413,20 @@ pub async fn import_into_account(
         // split it up, and a foreign shape is rejected before any write.
         // An explicit `source` still overrides.
         let kind = match source.as_str() {
-            "auto" => match crate::import::detect_source_within(bytes, account.institution) {
-                Some(k) => k,
-                None => {
-                    let name = label.as_deref().unwrap_or("file");
-                    errors.push(format!(
-                        "{name}: {}",
-                        crate::import::ImportError::DetectionFailed
-                    ));
-                    continue;
+            "auto" => {
+                match crate::import::detect_source_within(bytes, account.institution, account.kind)
+                {
+                    Some(k) => k,
+                    None => {
+                        let name = label.as_deref().unwrap_or("file");
+                        errors.push(format!(
+                            "{name}: {}",
+                            crate::import::ImportError::DetectionFailed
+                        ));
+                        continue;
+                    }
                 }
-            },
+            }
             other => match other.parse::<crate::import::ImportKind>() {
                 Ok(k) => k,
                 Err(_) => return Ok(import_error_redirect(&format!("unknown source {other:?}"))),
@@ -432,6 +443,7 @@ pub async fn import_into_account(
                 totals.total += s.total;
                 totals.inserted += s.inserted;
                 totals.skipped_duplicates += s.skipped_duplicates;
+                totals.ignored += s.ignored;
                 successes += 1;
             }
             Err(e) => {
@@ -453,7 +465,8 @@ pub async fn import_into_account(
         .append_pair("files", &successes.to_string())
         .append_pair("total", &totals.total.to_string())
         .append_pair("inserted", &totals.inserted.to_string())
-        .append_pair("skipped", &totals.skipped_duplicates.to_string());
+        .append_pair("skipped", &totals.skipped_duplicates.to_string())
+        .append_pair("ignored", &totals.ignored.to_string());
     if !errors.is_empty() {
         // Both banners render — success summary plus a red failure list.
         qs.append_pair("error", &errors.join("; "));
@@ -490,7 +503,7 @@ fn account_row(a: &Account, balances: &HashMap<i64, AccountBalance>) -> Markup {
         "Delete {} and all its transactions? This cannot be undone.",
         a.name
     );
-    let importers = a.institution.supported_importers();
+    let importers = a.institution.supported_importers(a.kind);
     let accept = import_accept_for(importers);
     html! {
         tr {
@@ -1017,6 +1030,7 @@ h1 { margin: 0 0 1rem; font-size: 1.25rem; }
 .count { color: color-mix(in srgb, CanvasText 60%, transparent); margin-top: .5rem; font-size: .85rem; }
 .flash { padding: .5rem .75rem; border-radius: .25rem; background: color-mix(in srgb, var(--pos) 15%, transparent); border: 1px solid var(--pos); margin: 0 0 1rem; }
 .flash.error { background: color-mix(in srgb, var(--neg) 15%, transparent); border-color: var(--neg); }
+.flash.warning { background: color-mix(in srgb, #e69500 15%, transparent); border-color: #e69500; }
 .new-account { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid color-mix(in srgb, CanvasText 10%, transparent); }
 .new-account h2 { font-size: 1rem; margin: 0 0 .75rem; }
 .new-account form { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; }

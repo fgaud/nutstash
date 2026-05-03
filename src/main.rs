@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand};
 use nutstash::account::AccountId;
 use nutstash::http::{router, AppState};
 use nutstash::import::{
-    import_cibc_csv, import_cibc_pdf, import_rogers_csv, import_rogers_pdf,
-    import_wealthsimple_csv, import_wise_csv,
+    import_cibc_chequing_csv, import_cibc_chequing_pdf, import_cibc_csv, import_cibc_pdf,
+    import_rogers_csv, import_rogers_pdf, import_wealthsimple_csv, import_wise_csv,
 };
 use sqlx::SqlitePool;
 use tower_http::trace::TraceLayer;
@@ -77,6 +77,22 @@ enum ImportSource {
     /// Import a CIBC credit-card PDF statement.
     CibcPdf {
         /// Target account id. Must be an existing CAD account.
+        #[arg(long)]
+        account_id: i64,
+        /// Path to the PDF file.
+        file: PathBuf,
+    },
+    /// Import a CIBC chequing CSV export (headerless, 4-column).
+    CibcChequing {
+        /// Target account id. Must be an existing CIBC Cash account.
+        #[arg(long)]
+        account_id: i64,
+        /// Path to the CSV file.
+        file: PathBuf,
+    },
+    /// Import a CIBC chequing PDF statement.
+    CibcChequingPdf {
+        /// Target account id. Must be an existing CIBC Cash account.
         #[arg(long)]
         account_id: i64,
         /// Path to the PDF file.
@@ -235,6 +251,30 @@ async fn run(cmd: Command, pool: &SqlitePool, out: &mut dyn Write) -> anyhow::Re
             )?;
         }
         Command::Import {
+            source: ImportSource::CibcChequing { account_id, file },
+        } => {
+            let summary = import_cibc_chequing_csv(pool, AccountId(account_id), &file)
+                .await
+                .with_context(|| format!("import cibc chequing csv {}", file.display()))?;
+            writeln!(
+                out,
+                "cibc_chequing: total={} inserted={} skipped_duplicates={}",
+                summary.total, summary.inserted, summary.skipped_duplicates
+            )?;
+        }
+        Command::Import {
+            source: ImportSource::CibcChequingPdf { account_id, file },
+        } => {
+            let summary = import_cibc_chequing_pdf(pool, AccountId(account_id), &file)
+                .await
+                .with_context(|| format!("import cibc chequing pdf {}", file.display()))?;
+            writeln!(
+                out,
+                "cibc_chequing_pdf: total={} inserted={} skipped_duplicates={} ignored={}",
+                summary.total, summary.inserted, summary.skipped_duplicates, summary.ignored
+            )?;
+        }
+        Command::Import {
             source: ImportSource::Wealthsimple { account_id, file },
         } => {
             let summary = import_wealthsimple_csv(pool, AccountId(account_id), &file)
@@ -301,6 +341,24 @@ mod tests {
         Command::Import {
             source: ImportSource::Cibc { account_id, file },
         }
+    }
+
+    fn cibc_chequing_cmd(account_id: i64, file: PathBuf) -> Command {
+        Command::Import {
+            source: ImportSource::CibcChequing { account_id, file },
+        }
+    }
+
+    async fn seed_cibc_chequing_account(pool: &SqlitePool) -> i64 {
+        sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('CIBC Chequing', 'CIBC', 'Cash', 'CAD')
+             RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .get(0)
     }
 
     fn wise_cmd(account_id: i64, file: PathBuf) -> Command {
@@ -448,6 +506,34 @@ mod tests {
         .unwrap_err();
         let chain = format!("{err:#}");
         assert!(chain.contains("account 42 not found"), "chain: {chain}");
+    }
+
+    #[tokio::test]
+    async fn import_cibc_chequing_prints_summary_then_rejects_reimport() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = seed_cibc_chequing_account(&pool).await;
+        let file = fixture_path("cibc_chequing_sample.csv");
+
+        let mut out = Vec::<u8>::new();
+        run(cibc_chequing_cmd(acct, file.clone()), &pool, &mut out)
+            .await
+            .unwrap();
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(
+            stdout.contains("cibc_chequing: total=4"),
+            "stdout: {stdout}"
+        );
+        assert!(stdout.contains("inserted=4"), "stdout: {stdout}");
+        assert!(stdout.contains("skipped_duplicates=0"), "stdout: {stdout}");
+
+        let mut out2 = Vec::<u8>::new();
+        let err = run(cibc_chequing_cmd(acct, file), &pool, &mut out2)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("file already imported"),
+            "chain: {err:#}"
+        );
     }
 
     #[tokio::test]
