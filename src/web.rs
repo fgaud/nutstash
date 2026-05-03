@@ -386,15 +386,26 @@ pub async fn import_into_account(
     }
 
     let acct = AccountId(account_id);
+    // Auto-detect is scoped to the account's institution, so we need the
+    // account row before dispatching any file. Loading it once up-front
+    // also catches the "account deleted mid-upload" case before any byte is
+    // spent parsing.
+    let Some(account) = repo::get_account(&state.pool, acct).await? else {
+        return Ok(import_error_redirect(&format!(
+            "account {account_id} not found"
+        )));
+    };
     let mut totals = crate::import::ImportSummary::default();
     let mut errors: Vec<String> = Vec::new();
     let mut successes: usize = 0;
     for (label, bytes) in &files {
-        // "auto" picks the importer per-file by content-sniffing, so a
-        // mixed batch (e.g. one PDF + one CSV) imports without the user
-        // having to split it up. An explicit `source` still overrides.
+        // "auto" picks the importer per-file by content-sniffing among the
+        // institution's own importers — so a mixed batch (e.g. one PDF +
+        // one CSV on a CIBC account) imports without the user having to
+        // split it up, and a foreign shape is rejected before any write.
+        // An explicit `source` still overrides.
         let kind = match source.as_str() {
-            "auto" => match crate::import::detect_source(bytes) {
+            "auto" => match crate::import::detect_source_within(bytes, account.institution) {
                 Some(k) => k,
                 None => {
                     let name = label.as_deref().unwrap_or("file");
@@ -437,17 +448,8 @@ pub async fn import_into_account(
         return Ok(import_error_redirect(&errors.join("; ")));
     }
 
-    // Look up the account name for the flash message so the user sees which
-    // account they just imported into.
-    let accounts = repo::list_accounts(&state.pool).await?;
-    let name = accounts
-        .iter()
-        .find(|a| a.id.0 == account_id)
-        .map(|a| a.name.clone())
-        .unwrap_or_else(|| format!("#{account_id}"));
-
     let mut qs = form_urlencoded::Serializer::new(String::new());
-    qs.append_pair("imported", &name)
+    qs.append_pair("imported", &account.name)
         .append_pair("files", &successes.to_string())
         .append_pair("total", &totals.total.to_string())
         .append_pair("inserted", &totals.inserted.to_string())

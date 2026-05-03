@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand};
 use nutstash::account::AccountId;
 use nutstash::http::{router, AppState};
 use nutstash::import::{
-    detect_source, import_bytes_as, import_cibc_csv, import_cibc_pdf, import_rogers_csv,
-    import_rogers_pdf, import_wealthsimple_csv, import_wise_csv,
+    import_cibc_csv, import_cibc_pdf, import_rogers_csv, import_rogers_pdf,
+    import_wealthsimple_csv, import_wise_csv,
 };
 use sqlx::SqlitePool;
 use tower_http::trace::TraceLayer;
@@ -50,14 +50,6 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum ImportSource {
-    /// Auto-detect the file type from its contents and import (default).
-    Auto {
-        /// Target account id. Must be an existing CAD account.
-        #[arg(long)]
-        account_id: i64,
-        /// Path to the file (CSV or PDF).
-        file: PathBuf,
-    },
     /// Import a Rogers Bank credit-card CSV export.
     Rogers {
         /// Target account id. Must be an existing CAD account.
@@ -195,31 +187,6 @@ async fn run(cmd: Command, pool: &SqlitePool, out: &mut dyn Write) -> anyhow::Re
             axum::serve(listener, app).await?;
         }
         Command::Import {
-            source: ImportSource::Auto { account_id, file },
-        } => {
-            let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
-            let kind = detect_source(&bytes).ok_or_else(|| {
-                anyhow::anyhow!("could not auto-detect file type of {}", file.display())
-            })?;
-            let summary = import_bytes_as(
-                pool,
-                AccountId(account_id),
-                kind,
-                &bytes,
-                Some(&file.display().to_string()),
-            )
-            .await
-            .with_context(|| format!("import {} as {}", file.display(), kind.as_str()))?;
-            writeln!(
-                out,
-                "{}: total={} inserted={} skipped_duplicates={}",
-                kind.as_str(),
-                summary.total,
-                summary.inserted,
-                summary.skipped_duplicates
-            )?;
-        }
-        Command::Import {
             source: ImportSource::Rogers { account_id, file },
         } => {
             let summary = import_rogers_csv(pool, AccountId(account_id), &file)
@@ -336,12 +303,6 @@ mod tests {
         }
     }
 
-    fn auto_cmd(account_id: i64, file: PathBuf) -> Command {
-        Command::Import {
-            source: ImportSource::Auto { account_id, file },
-        }
-    }
-
     fn wise_cmd(account_id: i64, file: PathBuf) -> Command {
         Command::Import {
             source: ImportSource::Wise { account_id, file },
@@ -382,21 +343,6 @@ mod tests {
             format!("{err:#}").contains("file already imported"),
             "chain: {err:#}"
         );
-    }
-
-    #[tokio::test]
-    async fn import_auto_detects_rogers_csv_and_labels_output() {
-        // `import auto` should sniff the file and print the resolved
-        // importer name in the summary line.
-        let pool = open_in_memory().await.unwrap();
-        let acct = seed_account(&pool, "Rogers WE", "Rogers", "CAD").await;
-        let file = fixture_path("rogers_sample.csv");
-
-        let mut out = Vec::<u8>::new();
-        run(auto_cmd(acct, file), &pool, &mut out).await.unwrap();
-        let stdout = String::from_utf8(out).unwrap();
-        assert!(stdout.starts_with("rogers:"), "stdout: {stdout}");
-        assert!(stdout.contains("inserted=4"), "stdout: {stdout}");
     }
 
     #[tokio::test]

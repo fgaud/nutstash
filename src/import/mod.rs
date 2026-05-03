@@ -18,7 +18,7 @@ use sqlx::sqlite::SqliteConnection;
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
 
-use crate::account::AccountId;
+use crate::account::{AccountId, Institution};
 use crate::money::Currency;
 use crate::storage::StorageError;
 
@@ -124,88 +124,37 @@ impl FromStr for ImportKind {
     }
 }
 
-/// Sniff `bytes` and return the importer that should handle them, or `None`
-/// if the content doesn't match any known shape. Detection rules, in order:
+/// Sniff `bytes` and return the importer that should handle them *for this
+/// institution*, or `None` if the content doesn't match any of the
+/// institution's supported importers. Scoping detection to the institution
+/// avoids the cross-issuer ambiguity that used to misroute CIBC PDFs: the
+/// upload form already knows the account (and hence the institution), so the
+/// detector only needs to pick among that issuer's own shapes.
 ///
-/// 1. `%PDF-` magic anywhere in the buffer → PDF. Then distinguish issuer
-///    by looking for `CIBC` inside a PDF info-dictionary entry
-///    (`/Author (CIBC…)`, `/Producer (CIBC…)`, etc.) rather than anywhere
-///    in the raw bytes — a Rogers statement whose content stream happens
-///    to mention `CIBC` (merchant name on a bill payment, legal text)
-///    must still route to the Rogers importer.
-/// 2. First non-empty line starts with `Date,Posted Date` → Rogers CSV.
-/// 3. First non-empty line starts with `"transaction_date","post_date"` →
-///    Wealthsimple CSV (the quoted header is distinctive enough that no
-///    other issuer collides).
-/// 4. First non-empty line starts with `YYYY-MM-DD,` → CIBC CSV (headerless,
-///    first column is always an ISO date).
-pub fn detect_source(bytes: &[u8]) -> Option<ImportKind> {
+/// For single-importer institutions (Wealthsimple, Wise) the function still
+/// verifies the bytes look like that importer's shape — a random PDF into
+/// a Wealthsimple account returns `None` rather than being force-routed.
+pub fn detect_source_within(bytes: &[u8], institution: Institution) -> Option<ImportKind> {
     let head = &bytes[..bytes.len().min(2048)];
-    if head.windows(5).any(|w| w == b"%PDF-") {
-        if has_cibc_info_dict_marker(bytes) {
-            return Some(ImportKind::CibcPdf);
-        }
-        return Some(ImportKind::RogersPdf);
-    }
-
+    let is_pdf = head.windows(5).any(|w| w == b"%PDF-");
     let text = String::from_utf8_lossy(head);
     let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
 
-    if first_line.starts_with("Date,Posted Date") {
-        return Some(ImportKind::RogersCsv);
-    }
-    if first_line.starts_with("\"transaction_date\",\"post_date\"") {
-        return Some(ImportKind::WealthsimpleCsv);
-    }
-    if first_line.starts_with("\"TransferWise ID\",Date") {
-        return Some(ImportKind::WiseCsv);
-    }
-    if looks_like_iso_date_prefixed_csv(first_line) {
-        return Some(ImportKind::CibcCsv);
+    for kind in institution.supported_importers() {
+        let matches = match kind {
+            ImportKind::RogersPdf | ImportKind::CibcPdf => is_pdf,
+            ImportKind::RogersCsv => first_line.starts_with("Date,Posted Date"),
+            ImportKind::CibcCsv => looks_like_iso_date_prefixed_csv(first_line),
+            ImportKind::WealthsimpleCsv => {
+                first_line.starts_with("\"transaction_date\",\"post_date\"")
+            }
+            ImportKind::WiseCsv => first_line.starts_with("\"TransferWise ID\",Date"),
+        };
+        if matches {
+            return Some(*kind);
+        }
     }
     None
-}
-
-/// True when `bytes` contains a PDF info-dictionary entry whose value begins
-/// with `CIBC`. Looks for `/<Key> (CIBC` where `<Key>` is any info-dict key
-/// (`Author`, `Producer`, `Creator`, `Title`, …) — CIBC populates these
-/// with strings like `(CIBC)` or `(CIBC Print Composer vX)`.
-///
-/// Scanning only inside the `/Key (value)` shape avoids false positives
-/// from a Rogers statement that happens to render the string `CIBC` as
-/// visible text (merchant name on a bill payment, legal references,
-/// etc.) — visible text lives in content streams, not info-dict values.
-fn has_cibc_info_dict_marker(bytes: &[u8]) -> bool {
-    // Walk every `/` in the buffer and check whether it introduces a
-    // `/Name (CIBC…` pair. Keeping it byte-level avoids the cost of a full
-    // PDF parse for what is just a fingerprint check.
-    for (i, _) in bytes.iter().enumerate().filter(|(_, b)| **b == b'/') {
-        let tail = &bytes[i + 1..];
-        // The name token runs to the next non-name byte. PDF names allow
-        // letters, digits, and a few punctuation marks; we only care about
-        // ASCII letters here since info-dict keys are short identifiers.
-        let name_end = tail
-            .iter()
-            .position(|b| !b.is_ascii_alphabetic())
-            .unwrap_or(tail.len());
-        if name_end == 0 {
-            continue;
-        }
-        let after_name = &tail[name_end..];
-        // Skip whitespace between the name and the opening `(`.
-        let paren_offset = after_name
-            .iter()
-            .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
-        let Some(off) = paren_offset else { continue };
-        if after_name.get(off) != Some(&b'(') {
-            continue;
-        }
-        let value_start = &after_name[off + 1..];
-        if value_start.starts_with(b"CIBC") {
-            return true;
-        }
-    }
-    false
 }
 
 /// True when `line` starts with `YYYY-MM-DD,` — the shape of every CIBC row.
@@ -227,8 +176,8 @@ fn looks_like_iso_date_prefixed_csv(line: &str) -> bool {
         && first[8..10].bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Dispatch to the right importer based on `kind`. Used by both the CLI
-/// `import auto` and the web upload form's Auto-detect option.
+/// Dispatch to the right importer based on `kind`. Used by the web upload
+/// form's Auto-detect option and by each CLI `import <source>` subcommand.
 pub async fn import_bytes_as(
     pool: &SqlitePool,
     account_id: AccountId,
@@ -650,85 +599,97 @@ mod tests {
     const WISE_USD_FIXTURE: &str = include_str!("../../tests/fixtures/wise_usd_sample.csv");
 
     #[test]
-    fn detect_source_picks_rogers_pdf_on_pdf_magic() {
-        assert_eq!(detect_source(b"%PDF-1.7\n..."), Some(ImportKind::RogersPdf));
+    fn detect_source_within_rogers_picks_pdf_on_pdf_magic() {
+        assert_eq!(
+            detect_source_within(b"%PDF-1.7\n...", Institution::Rogers),
+            Some(ImportKind::RogersPdf)
+        );
     }
 
     #[test]
-    fn detect_source_picks_rogers_pdf_when_magic_is_offset() {
+    fn detect_source_within_cibc_picks_cibc_pdf_on_pdf_magic() {
+        // Scoping to CIBC resolves what used to be an ambiguous heuristic:
+        // a 2019+ CIBC PDF with no info-dict marker used to fall through to
+        // RogersPdf. The form now knows the institution, so PDF magic under
+        // a CIBC account routes to the CIBC importer directly.
+        assert_eq!(
+            detect_source_within(b"%PDF-1.4\nrest", Institution::Cibc),
+            Some(ImportKind::CibcPdf)
+        );
+    }
+
+    #[test]
+    fn detect_source_within_rogers_handles_offset_pdf_magic() {
         // Rogers prepends a small Java-serialization header before %PDF-.
         let mut bytes = b"\xac\xed\x00\x05t\x00\x0fRogers.Statement".to_vec();
         bytes.extend_from_slice(b"%PDF-1.7\nrest");
-        assert_eq!(detect_source(&bytes), Some(ImportKind::RogersPdf));
-    }
-
-    #[test]
-    fn detect_source_picks_cibc_pdf_when_info_dict_marker_is_present() {
-        // CIBC PDFs populate the info dict with `/Author (CIBC)`-style
-        // entries. Anywhere in the file, as long as it's the `/Key (value)`
-        // shape, counts.
-        let mut bytes = b"%PDF-1.7\n".to_vec();
-        bytes.extend_from_slice(b"<< /Author (CIBC) /Title (Statement) >>\n");
-        assert_eq!(detect_source(&bytes), Some(ImportKind::CibcPdf));
-
-        // `/Producer (CIBC Print Composer v3)` shape from older vintages.
-        let mut bytes = b"%PDF-1.7\n".to_vec();
-        bytes.extend_from_slice(b"/Producer (CIBC Print Composer v3)\n");
-        assert_eq!(detect_source(&bytes), Some(ImportKind::CibcPdf));
-    }
-
-    #[test]
-    fn detect_source_ignores_cibc_inside_content_stream() {
-        // A Rogers statement whose page text happens to contain the word
-        // `CIBC` (merchant name on a bill payment, legalese, etc.) must
-        // still route to the Rogers importer — the fingerprint is the
-        // info-dict entry shape, not any occurrence of the string.
-        let mut bytes = b"%PDF-1.7\n".to_vec();
-        bytes.extend_from_slice(b"/Author (Rogers Bank)\n");
-        bytes.extend_from_slice(b"BT /F1 10 Tf (Payment to CIBC CREDIT CARD) Tj ET\n");
-        assert_eq!(detect_source(&bytes), Some(ImportKind::RogersPdf));
-    }
-
-    #[test]
-    fn detect_source_picks_rogers_csv_from_header() {
         assert_eq!(
-            detect_source(FIXTURE.as_bytes()),
+            detect_source_within(&bytes, Institution::Rogers),
+            Some(ImportKind::RogersPdf)
+        );
+    }
+
+    #[test]
+    fn detect_source_within_rogers_picks_csv_from_header() {
+        assert_eq!(
+            detect_source_within(FIXTURE.as_bytes(), Institution::Rogers),
             Some(ImportKind::RogersCsv)
         );
     }
 
     #[test]
-    fn detect_source_picks_wealthsimple_csv_from_quoted_header() {
+    fn detect_source_within_wealthsimple_picks_csv_from_quoted_header() {
         assert_eq!(
-            detect_source(WEALTHSIMPLE_FIXTURE.as_bytes()),
+            detect_source_within(WEALTHSIMPLE_FIXTURE.as_bytes(), Institution::Wealthsimple),
             Some(ImportKind::WealthsimpleCsv)
         );
     }
 
     #[test]
-    fn detect_source_picks_wise_csv_from_transferwise_id_header() {
+    fn detect_source_within_wise_picks_csv_from_transferwise_id_header() {
         assert_eq!(
-            detect_source(WISE_FIXTURE.as_bytes()),
+            detect_source_within(WISE_FIXTURE.as_bytes(), Institution::Wise),
             Some(ImportKind::WiseCsv)
         );
     }
 
     #[test]
-    fn detect_source_picks_cibc_csv_from_headerless_iso_date_row() {
+    fn detect_source_within_cibc_picks_csv_from_headerless_iso_date_row() {
         assert_eq!(
-            detect_source(CIBC_FIXTURE.as_bytes()),
+            detect_source_within(CIBC_FIXTURE.as_bytes(), Institution::Cibc),
             Some(ImportKind::CibcCsv)
         );
     }
 
     #[test]
-    fn detect_source_returns_none_on_unknown_shape() {
-        assert_eq!(detect_source(b"some,unknown,shape\nfoo,bar,baz\n"), None);
+    fn detect_source_within_rejects_shape_foreign_to_the_institution() {
+        // A Rogers CSV fed into a Wealthsimple account must return None —
+        // even though the bytes parse cleanly elsewhere, they don't match
+        // any importer that Wealthsimple supports, so routing it would land
+        // the user in a parse error after the fact. `None` surfaces the
+        // mismatch before the write.
+        assert_eq!(
+            detect_source_within(FIXTURE.as_bytes(), Institution::Wealthsimple),
+            None
+        );
+        // A PDF under Wise (which has no PDF importer) is likewise rejected.
+        assert_eq!(
+            detect_source_within(b"%PDF-1.7\nrest", Institution::Wise),
+            None
+        );
     }
 
     #[test]
-    fn detect_source_returns_none_on_empty_input() {
-        assert_eq!(detect_source(b""), None);
+    fn detect_source_within_returns_none_on_unknown_shape() {
+        assert_eq!(
+            detect_source_within(b"some,unknown,shape\nfoo,bar,baz\n", Institution::Rogers),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_source_within_returns_none_on_empty_input() {
+        assert_eq!(detect_source_within(b"", Institution::Rogers), None);
     }
 
     async fn make_rogers_account(pool: &SqlitePool, currency: &str) -> AccountId {
