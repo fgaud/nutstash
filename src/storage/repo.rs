@@ -220,7 +220,7 @@ pub async fn account_balances(
     Ok(out)
 }
 
-/// Granularity of a time-series bucketing. Used by `spending_by_bucket_cad`.
+/// Granularity of a time-series bucketing. Used by `cashflow_by_bucket_cad`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Granularity {
     Day,
@@ -327,30 +327,43 @@ impl Granularity {
     }
 }
 
-/// Per-account time-series of CAD-converted spending.
+/// Per-account time-series of CAD-converted cashflow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSeries {
     pub account_id: i64,
     pub account_name: String,
-    /// One value per bucket in `BucketedSpending::buckets`, same order.
-    /// Zero means "no spending in that bucket" (not "missing data").
+    /// One value per bucket in `BucketedCashflow::buckets`, same order.
+    /// Zero means "no activity in that bucket" (not "missing data").
     pub data: Vec<Decimal>,
 }
 
-/// Result of `spending_by_bucket_cad`. `buckets[i]` labels column `i`;
-/// `series[j].data[i]` is account `j`'s spending in bucket `i`.
+/// Result of `cashflow_by_bucket_cad`. `buckets[i]` labels column `i`;
+/// `series[j].data[i]` is account `j`'s total in bucket `i`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BucketedSpending {
+pub struct BucketedCashflow {
     pub buckets: Vec<String>,
     pub series: Vec<AccountSeries>,
 }
 
-/// Sum per-account spending in CAD, bucketed by `granularity`, in the window
-/// `[window_start, today]` (inclusive, UTC dates).
+/// Which side of the ledger to sum in `cashflow_by_bucket_cad`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cashflow {
+    /// "How much did I spend": CreditCard charges (`amount > 0`) and
+    /// Cash/Brokerage withdrawals (`amount < 0`), converted to positive
+    /// CAD magnitudes.
+    Spending,
+    /// "How much did I earn": Cash/Brokerage inflows (`amount > 0`) only.
+    /// Credit-card refunds and payments are excluded — they're either
+    /// reimbursements for spending or transfers, not new money in.
+    Income,
+}
+
+/// Sum per-account cashflow in CAD, bucketed by `granularity`, in the
+/// window `[window_start, today]` (inclusive, UTC dates).
 ///
-/// Only *outflows* count: `amount > 0` on a CreditCard (charge), `amount < 0`
-/// on Cash/Brokerage (withdrawal). Refunds / inflows are excluded — the
-/// chart answers "how much did I spend", not net cashflow.
+/// `direction` picks between "spending" and "income" (see [`Cashflow`]).
+/// Transfers between the user's own accounts are excluded in both modes —
+/// see [`detect_transfer_ids`] for the heuristic.
 ///
 /// Non-CAD transactions are converted using the cached FX rate for the
 /// posted-date (forward-filled to the most recent prior cached date —
@@ -358,14 +371,15 @@ pub struct BucketedSpending {
 /// `today` first; rows whose currency has no applicable rate are skipped
 /// with a `tracing::warn` rather than failing the whole query.
 ///
-/// Accounts with zero spending across all buckets are omitted from
+/// Accounts with zero activity across all buckets are omitted from
 /// `series`; the chart UI has nothing to stack from them anyway.
-pub async fn spending_by_bucket_cad(
+pub async fn cashflow_by_bucket_cad(
     pool: &SqlitePool,
+    direction: Cashflow,
     granularity: Granularity,
     window_start: Date,
     today: Date,
-) -> Result<BucketedSpending, StorageError> {
+) -> Result<BucketedCashflow, StorageError> {
     use std::collections::{BTreeMap, HashMap};
 
     // Pull all foreign-currency rates once. Personal ledgers have ~5 years ×
@@ -398,10 +412,19 @@ pub async fn spending_by_bucket_cad(
         fx.entry(currency).or_default().push((date, rate));
     }
 
+    // Pairs of transactions that cancel each other across the user's own
+    // accounts — excluded from both spending and income so a credit-card
+    // payment doesn't show up as an outflow on the chequing side and a
+    // brokerage contribution doesn't count as "income" on the brokerage.
+    // The pair detection scans the whole table (not just the window) so a
+    // pair straddling the window boundary is still caught.
+    let transfer_ids = detect_transfer_ids(pool).await?;
+
     // Transactions in window plus the account's kind (to decide which sign
-    // counts as spending) and name (for the chart legend).
+    // counts) and name (for the chart legend).
     let txn_rows = sqlx::query(
-        "SELECT t.account_id,
+        "SELECT t.id AS txn_id,
+                t.account_id,
                 a.name AS account_name,
                 a.kind AS account_kind,
                 CAST(t.amount AS TEXT) AS amount,
@@ -428,6 +451,10 @@ pub async fn spending_by_bucket_cad(
     let mut acct_data: BTreeMap<i64, (String, Vec<Decimal>)> = BTreeMap::new();
 
     for row in txn_rows {
+        let txn_id: i64 = row.get("txn_id");
+        if transfer_ids.contains(&txn_id) {
+            continue;
+        }
         let account_id: i64 = row.get("account_id");
         let account_name: String = row.get("account_name");
         let kind_s: String = row.get("account_kind");
@@ -447,25 +474,34 @@ pub async fn spending_by_bucket_cad(
         let date = Date::parse(&date_s, fmt)
             .map_err(|e| StorageError::Decode(format!("invalid posted_date {date_s:?}: {e}")))?;
 
-        // Spending in the "how much I paid" sense: positive charge on a
-        // credit card, negative movement on an asset account. Negative CC
-        // entries are refunds/payments — excluded per the charter.
-        let spend = match kind {
-            AccountKind::CreditCard if amount.is_sign_positive() => amount,
-            AccountKind::Cash | AccountKind::Brokerage if amount.is_sign_negative() => -amount,
+        let magnitude = match (direction, kind) {
+            // Spending: CC charge (positive) or asset withdrawal (negative).
+            (Cashflow::Spending, AccountKind::CreditCard) if amount.is_sign_positive() => amount,
+            (Cashflow::Spending, AccountKind::Cash | AccountKind::Brokerage)
+                if amount.is_sign_negative() =>
+            {
+                -amount
+            }
+            // Income: asset inflow only. Credit-card refunds aren't "income" —
+            // they reverse spending that already showed up.
+            (Cashflow::Income, AccountKind::Cash | AccountKind::Brokerage)
+                if amount.is_sign_positive() =>
+            {
+                amount
+            }
             _ => continue,
         };
 
         let cad = if currency == Currency::Cad {
-            spend
+            magnitude
         } else {
             match fx_lookup(&fx, currency, date) {
-                Some(rate) => spend * rate,
+                Some(rate) => magnitude * rate,
                 None => {
                     tracing::warn!(
                         currency = %currency,
                         date = %date,
-                        "no FX rate cached; excluding transaction from spending chart"
+                        "no FX rate cached; excluding transaction from cashflow chart"
                     );
                     continue;
                 }
@@ -494,7 +530,168 @@ pub async fn spending_by_bucket_cad(
         })
         .collect();
 
-    Ok(BucketedSpending { buckets, series })
+    Ok(BucketedCashflow { buckets, series })
+}
+
+/// Identify transactions that are part of a transfer between the user's own
+/// accounts. Returned ids are excluded from both spending and income totals.
+///
+/// Matching rules (greedy; each row pairs at most once):
+///
+/// - **Asset ↔ asset** (Cash/Brokerage → Cash/Brokerage): a negative row on
+///   account A pairs with a positive row on account B of equal magnitude
+///   and same currency, posted within ±3 days. Covers chequing → brokerage
+///   contributions, inter-bank transfers, etc.
+/// - **Asset → CreditCard payment** (Cash/Brokerage → CreditCard): a
+///   negative row on an asset account pairs with a negative row (payment)
+///   on a CC of equal magnitude and same currency, posted within ±3 days.
+///   CC payments are stored as negative (money returned to the issuer).
+///
+/// The ±3-day window absorbs posting-date drift between two banks. Within
+/// a candidate pair, the closest-in-time match wins; outflows are visited
+/// in date order, so the earliest outflow claims its best partner first.
+/// Rows that can't find a partner stay unflagged and keep their normal
+/// spending/income treatment.
+///
+/// **Known limitations:**
+/// - Exact-magnitude match. A $0.50 wire fee (e.g. `-500.00 / +499.50`)
+///   breaks the pair; both rows then flow through as normal spending /
+///   income. Widening to a small tolerance risks false positives on
+///   round-number spending.
+/// - Greedy ordering. When two outflows compete for the same partner, the
+///   earlier outflow wins even if the later one is a closer temporal match.
+///   Acceptable for a personal ledger; proper bipartite matching is overkill.
+///
+/// A personal ledger has thousands of rows; the cost is dominated by the
+/// SQL round-trip.
+pub(crate) async fn detect_transfer_ids(
+    pool: &SqlitePool,
+) -> Result<std::collections::HashSet<i64>, StorageError> {
+    use std::collections::{HashMap, HashSet};
+
+    let rows = sqlx::query(
+        "SELECT t.id, t.account_id, a.kind AS account_kind,
+                CAST(t.amount AS TEXT) AS amount, t.currency,
+                substr(t.posted_at, 1, 10) AS posted_date
+         FROM transactions t
+         JOIN accounts a ON a.id = t.account_id",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    #[derive(Clone, Copy)]
+    struct Row {
+        id: i64,
+        account_id: i64,
+        kind: AccountKind,
+        amount: Decimal,
+        currency: Currency,
+        date: Date,
+    }
+
+    let mut parsed: Vec<Row> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let kind_s: String = row.get("account_kind");
+        let kind: AccountKind = kind_s
+            .parse()
+            .map_err(|_| StorageError::Decode(format!("unknown account kind {kind_s:?}")))?;
+        let amount_s: String = row.get("amount");
+        let amount: Decimal = amount_s
+            .parse()
+            .map_err(|e| StorageError::Decode(format!("invalid amount {amount_s:?}: {e}")))?;
+        let ccy_s: String = row.get("currency");
+        // Unsupported currencies can't be part of a transfer pair we'd
+        // recognize anyway — skip silently rather than failing the chart.
+        let Ok(currency) = ccy_s.parse::<Currency>() else {
+            continue;
+        };
+        let date_s: String = row.get("posted_date");
+        let fmt = format_description!("[year]-[month]-[day]");
+        let date = Date::parse(&date_s, fmt)
+            .map_err(|e| StorageError::Decode(format!("invalid posted_date {date_s:?}: {e}")))?;
+        parsed.push(Row {
+            id: row.get("id"),
+            account_id: row.get("account_id"),
+            kind,
+            amount,
+            currency,
+            date,
+        });
+    }
+
+    // Sort by date so closer matches win the greedy pairing.
+    parsed.sort_by_key(|r| r.date);
+
+    // Index of unmatched counterpart rows: `(currency, magnitude, role)
+    // → Vec<row_idx>`. `Role` distinguishes an asset inflow from a
+    // CC payment, which cancel opposite roles.
+    //
+    // For an asset outflow (`amount < 0` on Cash/Brokerage), the partner is
+    // either an asset inflow (`amount > 0` on Cash/Brokerage) on a different
+    // account, or a CC payment (`amount < 0` on CreditCard) on a different
+    // account. Iterate outflows first, consume counterpart rows from the
+    // index as they match.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Role {
+        AssetInflow,
+        CcPayment,
+    }
+
+    // Build counterpart index: everything that could match an asset outflow.
+    let mut index: HashMap<(Currency, Decimal, Role), Vec<usize>> = HashMap::new();
+    for (i, r) in parsed.iter().enumerate() {
+        let role = match (r.kind, r.amount.is_sign_positive(), r.amount.is_zero()) {
+            (AccountKind::Cash | AccountKind::Brokerage, true, false) => Role::AssetInflow,
+            (AccountKind::CreditCard, false, false) => Role::CcPayment,
+            _ => continue,
+        };
+        index
+            .entry((r.currency, r.amount.abs(), role))
+            .or_default()
+            .push(i);
+    }
+
+    let mut matched: HashSet<i64> = HashSet::new();
+    let tolerance = Duration::days(3);
+
+    for (i, r) in parsed.iter().enumerate() {
+        // Only drive from asset outflows — guarantees each pair is visited
+        // from one side and avoids double-matching.
+        let is_asset_outflow = matches!(r.kind, AccountKind::Cash | AccountKind::Brokerage)
+            && r.amount.is_sign_negative();
+        if !is_asset_outflow || matched.contains(&r.id) {
+            continue;
+        }
+
+        let magnitude = r.amount.abs();
+        // Try asset-inflow partner first, then CC payment. Within each
+        // bucket, pick the closest-in-time counterpart on a different
+        // account that is itself unmatched and within tolerance.
+        let mut found: Option<(Role, usize)> = None;
+        for role in [Role::AssetInflow, Role::CcPayment] {
+            let Some(candidates) = index.get(&(r.currency, magnitude, role)) else {
+                continue;
+            };
+            let best = candidates
+                .iter()
+                .copied()
+                .filter(|&j| j != i)
+                .filter(|&j| !matched.contains(&parsed[j].id))
+                .filter(|&j| parsed[j].account_id != r.account_id)
+                .filter(|&j| (parsed[j].date - r.date).abs() <= tolerance)
+                .min_by_key(|&j| (parsed[j].date - r.date).whole_days().abs());
+            if let Some(j) = best {
+                found = Some((role, j));
+                break;
+            }
+        }
+        if let Some((_, j)) = found {
+            matched.insert(r.id);
+            matched.insert(parsed[j].id);
+        }
+    }
+
+    Ok(matched)
 }
 
 /// Forward-fill: return the rate for the latest cached date `<= target`.
@@ -1318,8 +1515,9 @@ mod tests {
         seed_spend_txn(&pool, acct, "2026-03-20T00:00:00Z", "70.00", "CAD", "b").await;
         seed_spend_txn(&pool, acct, "2026-03-25T00:00:00Z", "-500.00", "CAD", "pay").await;
 
-        let got = spending_by_bucket_cad(
+        let got = cashflow_by_bucket_cad(
             &pool,
+            Cashflow::Spending,
             Granularity::Month,
             date!(2026 - 01 - 01),
             date!(2026 - 03 - 31),
@@ -1348,8 +1546,9 @@ mod tests {
         seed_fx(&pool, "USD", "2026-04-02", "1.37").await;
         seed_spend_txn(&pool, acct, "2026-04-02T12:00:00Z", "10.00", "USD", "usd").await;
 
-        let got = spending_by_bucket_cad(
+        let got = cashflow_by_bucket_cad(
             &pool,
+            Cashflow::Spending,
             Granularity::Month,
             date!(2026 - 04 - 01),
             date!(2026 - 04 - 30),
@@ -1376,8 +1575,9 @@ mod tests {
         seed_fx(&pool, "EUR", "2026-04-03", "1.50").await; // Friday
         seed_spend_txn(&pool, acct, "2026-04-04T10:00:00Z", "20.00", "EUR", "sat").await;
 
-        let got = spending_by_bucket_cad(
+        let got = cashflow_by_bucket_cad(
             &pool,
+            Cashflow::Spending,
             Granularity::Month,
             date!(2026 - 04 - 01),
             date!(2026 - 04 - 30),
@@ -1402,8 +1602,9 @@ mod tests {
         seed_fx(&pool, "USD", "2026-04-10", "1.37").await;
         seed_spend_txn(&pool, acct, "2026-04-01T00:00:00Z", "10.00", "USD", "early").await;
 
-        let got = spending_by_bucket_cad(
+        let got = cashflow_by_bucket_cad(
             &pool,
+            Cashflow::Spending,
             Granularity::Month,
             date!(2026 - 04 - 01),
             date!(2026 - 04 - 30),
@@ -1430,8 +1631,9 @@ mod tests {
         seed_spend_txn(&pool, acct, "2026-03-05T00:00:00Z", "-40.00", "CAD", "w").await;
         seed_spend_txn(&pool, acct, "2026-03-10T00:00:00Z", "100.00", "CAD", "d").await;
 
-        let got = spending_by_bucket_cad(
+        let got = cashflow_by_bucket_cad(
             &pool,
+            Cashflow::Spending,
             Granularity::Month,
             date!(2026 - 03 - 01),
             date!(2026 - 03 - 31),
@@ -1474,8 +1676,9 @@ mod tests {
         )
         .await;
 
-        let got = spending_by_bucket_cad(
+        let got = cashflow_by_bucket_cad(
             &pool,
+            Cashflow::Spending,
             Granularity::Month,
             date!(2026 - 03 - 01),
             date!(2026 - 03 - 31),
@@ -1484,5 +1687,336 @@ mod tests {
         .unwrap();
         assert_eq!(got.series.len(), 1);
         assert_eq!(got.series[0].account_name, "Spender");
+    }
+
+    #[tokio::test]
+    async fn income_by_bucket_sums_cash_inflows_only() {
+        // Chequing account: a deposit (positive) is income, a withdrawal
+        // (negative) is not. CC refunds on another account must not show up
+        // as income either.
+        let pool = open_in_memory().await.unwrap();
+        let chequing: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let cc: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Card', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        seed_spend_txn(
+            &pool,
+            chequing,
+            "2026-03-05T00:00:00Z",
+            "2500.00",
+            "CAD",
+            "pay",
+        )
+        .await;
+        seed_spend_txn(
+            &pool,
+            chequing,
+            "2026-03-10T00:00:00Z",
+            "-40.00",
+            "CAD",
+            "wdr",
+        )
+        .await;
+        seed_spend_txn(&pool, cc, "2026-03-12T00:00:00Z", "-15.00", "CAD", "refund").await;
+
+        let got = cashflow_by_bucket_cad(
+            &pool,
+            Cashflow::Income,
+            Granularity::Month,
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.series.len(), 1);
+        assert_eq!(got.series[0].account_name, "Chequing");
+        assert_eq!(got.series[0].data, vec![dec("2500.00")]);
+    }
+
+    #[tokio::test]
+    async fn detect_transfers_pairs_chequing_to_brokerage() {
+        // Classic contribution: -500 on chequing on Mar 5, +500 on brokerage
+        // on Mar 6. Both rows must be flagged and excluded from spending.
+        let pool = open_in_memory().await.unwrap();
+        let chequing: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let broker: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Wealthsimple', 'Wealthsimple', 'Brokerage', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        seed_spend_txn(
+            &pool,
+            chequing,
+            "2026-03-05T00:00:00Z",
+            "-500.00",
+            "CAD",
+            "out",
+        )
+        .await;
+        seed_spend_txn(&pool, broker, "2026-03-06T00:00:00Z", "500.00", "CAD", "in").await;
+
+        let transfers = detect_transfer_ids(&pool).await.unwrap();
+        assert_eq!(transfers.len(), 2);
+
+        // Spending should not include the chequing outflow.
+        let spending = cashflow_by_bucket_cad(
+            &pool,
+            Cashflow::Spending,
+            Granularity::Month,
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+        )
+        .await
+        .unwrap();
+        assert!(spending.series.is_empty(), "got {:?}", spending.series);
+
+        // Income should not include the brokerage inflow.
+        let income = cashflow_by_bucket_cad(
+            &pool,
+            Cashflow::Income,
+            Granularity::Month,
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+        )
+        .await
+        .unwrap();
+        assert!(income.series.is_empty(), "got {:?}", income.series);
+    }
+
+    #[tokio::test]
+    async fn detect_transfers_pairs_cc_payment_from_chequing() {
+        // -1000 on chequing on Apr 1 and -1000 on the CC on Apr 3 is a
+        // payment. Both must drop out of spending.
+        let pool = open_in_memory().await.unwrap();
+        let chequing: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let cc: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Card', 'Rogers', 'CreditCard', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        seed_spend_txn(
+            &pool,
+            chequing,
+            "2026-04-01T00:00:00Z",
+            "-1000.00",
+            "CAD",
+            "pay",
+        )
+        .await;
+        seed_spend_txn(
+            &pool,
+            cc,
+            "2026-04-03T00:00:00Z",
+            "-1000.00",
+            "CAD",
+            "apply",
+        )
+        .await;
+        // Plus a real charge on the card that must still count as spending.
+        seed_spend_txn(&pool, cc, "2026-04-10T00:00:00Z", "25.00", "CAD", "coffee").await;
+
+        let transfers = detect_transfer_ids(&pool).await.unwrap();
+        assert_eq!(transfers.len(), 2);
+
+        let spending = cashflow_by_bucket_cad(
+            &pool,
+            Cashflow::Spending,
+            Granularity::Month,
+            date!(2026 - 04 - 01),
+            date!(2026 - 04 - 30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spending.series.len(), 1);
+        assert_eq!(spending.series[0].account_name, "Card");
+        assert_eq!(spending.series[0].data, vec![dec("25.00")]);
+    }
+
+    #[tokio::test]
+    async fn detect_transfers_leaves_unpaired_rows_alone() {
+        // -500 on chequing and +600 on brokerage aren't a pair (different
+        // magnitudes). The chequing row still shows up as spending.
+        let pool = open_in_memory().await.unwrap();
+        let chequing: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let broker: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Broker', 'Wealthsimple', 'Brokerage', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        seed_spend_txn(
+            &pool,
+            chequing,
+            "2026-03-05T00:00:00Z",
+            "-500.00",
+            "CAD",
+            "out",
+        )
+        .await;
+        seed_spend_txn(
+            &pool,
+            broker,
+            "2026-03-06T00:00:00Z",
+            "600.00",
+            "CAD",
+            "mismatch",
+        )
+        .await;
+
+        let transfers = detect_transfer_ids(&pool).await.unwrap();
+        assert!(transfers.is_empty());
+
+        let spending = cashflow_by_bucket_cad(
+            &pool,
+            Cashflow::Spending,
+            Granularity::Month,
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spending.series.len(), 1);
+        assert_eq!(spending.series[0].data, vec![dec("500.00")]);
+    }
+
+    #[tokio::test]
+    async fn detect_transfers_ignores_rows_outside_date_tolerance() {
+        // -500 on chequing on Mar 1, +500 on brokerage on Mar 15 — 14 days
+        // apart, well past the ±3-day tolerance. Not a pair.
+        let pool = open_in_memory().await.unwrap();
+        let chequing: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let broker: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Broker', 'Wealthsimple', 'Brokerage', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        seed_spend_txn(
+            &pool,
+            chequing,
+            "2026-03-01T00:00:00Z",
+            "-500.00",
+            "CAD",
+            "a",
+        )
+        .await;
+        seed_spend_txn(&pool, broker, "2026-03-15T00:00:00Z", "500.00", "CAD", "b").await;
+
+        let transfers = detect_transfer_ids(&pool).await.unwrap();
+        assert!(transfers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn detect_transfers_requires_distinct_accounts() {
+        // Two offsetting rows on the same chequing account must NOT pair
+        // (that's a refund/reversal, not a transfer).
+        let pool = open_in_memory().await.unwrap();
+        let chequing: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        seed_spend_txn(
+            &pool,
+            chequing,
+            "2026-03-05T00:00:00Z",
+            "-50.00",
+            "CAD",
+            "out",
+        )
+        .await;
+        seed_spend_txn(
+            &pool,
+            chequing,
+            "2026-03-06T00:00:00Z",
+            "50.00",
+            "CAD",
+            "reverse",
+        )
+        .await;
+
+        let transfers = detect_transfer_ids(&pool).await.unwrap();
+        assert!(transfers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn detect_transfers_pairs_brokerage_to_brokerage() {
+        // Moving $200 from one brokerage to another is still a transfer —
+        // neither leg should count as spending or income.
+        let pool = open_in_memory().await.unwrap();
+        let a: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Broker A', 'Wealthsimple', 'Brokerage', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let b: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Broker B', 'Wealthsimple', 'Brokerage', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        seed_spend_txn(&pool, a, "2026-03-05T00:00:00Z", "-200.00", "CAD", "out").await;
+        seed_spend_txn(&pool, b, "2026-03-05T00:00:00Z", "200.00", "CAD", "in").await;
+
+        let transfers = detect_transfer_ids(&pool).await.unwrap();
+        assert_eq!(transfers.len(), 2);
     }
 }

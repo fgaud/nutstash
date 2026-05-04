@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 
 use crate::http::{AppState, WebError};
 use crate::import::ImportKind;
-use crate::storage::repo::{self, AccountBalance, Granularity, TransactionListItem};
+use crate::storage::repo::{self, AccountBalance, Cashflow, Granularity, TransactionListItem};
 use crate::{Account, AccountId, AccountKind, Currency, Institution};
 
 const ALL_KINDS: &[AccountKind] = &[
@@ -667,7 +667,7 @@ pub async fn transactions_page(
 }
 
 #[derive(Debug, Deserialize, Default)]
-pub struct SpendingQuery {
+pub struct CashflowQuery {
     /// `day` | `week` | `month` | `year`. Defaults to `month`.
     #[serde(default)]
     pub g: Option<String>,
@@ -688,8 +688,27 @@ pub struct SpendingQuery {
 /// the cached Bank of Canada rate for the posted date (forward-filled).
 /// `fx_rates` must be populated up through today; see `fx::ensure_rates_through`.
 pub async fn spending_page(
-    Query(q): Query<SpendingQuery>,
+    Query(q): Query<CashflowQuery>,
     State(state): State<AppState>,
+) -> Result<Markup, WebError> {
+    cashflow_page(state, q, Cashflow::Spending).await
+}
+
+/// Stacked-bar income chart. Mirror of `spending_page` but sums inflows on
+/// Cash/Brokerage accounts; CC refunds are not counted (they reverse
+/// spending, not income). Cross-account transfers are filtered out the
+/// same way as in /spending.
+pub async fn income_page(
+    Query(q): Query<CashflowQuery>,
+    State(state): State<AppState>,
+) -> Result<Markup, WebError> {
+    cashflow_page(state, q, Cashflow::Income).await
+}
+
+async fn cashflow_page(
+    state: AppState,
+    q: CashflowQuery,
+    direction: Cashflow,
 ) -> Result<Markup, WebError> {
     let granularity =
         q.g.as_deref()
@@ -717,13 +736,21 @@ pub async fn spending_page(
     // currency; thereafter `ensure_rates_through` is a no-op because the
     // cache already covers `window_end`. If BoC is unreachable we log and
     // press on — the chart renders with whatever's cached, and any uncached
-    // days get dropped (with a warning) inside `spending_by_bucket_cad`.
+    // days get dropped (with a warning) inside `cashflow_by_bucket_cad`.
     if let Err(e) = refresh_fx_for_window(&state.pool, window_start, window_end).await {
         tracing::warn!(error = %e, "fx refresh failed; rendering with cached rates");
     }
 
-    let data =
-        repo::spending_by_bucket_cad(&state.pool, granularity, window_start, window_end).await?;
+    let data = repo::cashflow_by_bucket_cad(
+        &state.pool,
+        direction,
+        granularity,
+        window_start,
+        window_end,
+    )
+    .await?;
+
+    let labels = CashflowLabels::for_direction(direction);
 
     // Pre-serialize the Chart.js payload on the server. Decimal → string so
     // we don't silently round cents, then Chart.js parses the string as a
@@ -734,7 +761,7 @@ pub async fn spending_page(
         .iter()
         .map(|s| {
             let color = palette_color(s.account_id);
-            let values: Vec<String> = s.data.iter().map(|v| v.to_string()).collect();
+            let values: Vec<String> = s.data.iter().map(|v: &Decimal| v.to_string()).collect();
             serde_json::json!({
                 "label": s.account_name,
                 "data": values,
@@ -745,9 +772,10 @@ pub async fn spending_page(
         .collect();
     let datasets_json = serde_json::to_string(&datasets).unwrap_or_else(|_| "[]".into());
 
+    let canvas_id = labels.canvas_id;
     let chart_js = format!(
         r#"
-        const ctx = document.getElementById('spending-chart');
+        const ctx = document.getElementById('{canvas_id}');
         new Chart(ctx, {{
             type: 'bar',
             data: {{ labels: {labels_json}, datasets: {datasets_json} }},
@@ -775,11 +803,14 @@ pub async fn spending_page(
     let empty = data.series.is_empty();
     let from_value = window_start.to_string();
     let to_value = window_end.to_string();
+    let route = labels.route;
+    let title = labels.title;
+    let empty_msg = labels.empty_msg;
     Ok(layout(
-        "Spending",
+        title,
         html! {
-            h1 { "Spending" }
-            form.filters method="get" action="/spending" {
+            h1 { (title) }
+            form.filters method="get" action=(route) {
                 label {
                     "Granularity "
                     select name="g" onchange="this.form.submit()" {
@@ -803,23 +834,49 @@ pub async fn spending_page(
             div.presets {
                 "Presets: "
                 @for p in RANGE_PRESETS {
-                    a href=(preset_href(granularity, p, today)) { (p.label) }
+                    a href=(preset_href(route, granularity, p, today)) { (p.label) }
                 }
             }
             @if empty {
-                p.empty {
-                    "No spending in this window. Import some statements first, "
-                    "or widen the granularity."
-                }
+                p.empty { (empty_msg) }
             } @else {
                 div.chart-wrap {
-                    canvas id="spending-chart" {}
+                    canvas id=(canvas_id) {}
                 }
                 script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" {}
                 script { (PreEscaped(chart_js)) }
             }
         },
     ))
+}
+
+struct CashflowLabels {
+    title: &'static str,
+    route: &'static str,
+    canvas_id: &'static str,
+    empty_msg: &'static str,
+}
+
+impl CashflowLabels {
+    fn for_direction(direction: Cashflow) -> Self {
+        match direction {
+            Cashflow::Spending => CashflowLabels {
+                title: "Spending",
+                route: "/spending",
+                canvas_id: "spending-chart",
+                empty_msg: "No spending in this window. Import some statements first, \
+                            or widen the granularity.",
+            },
+            Cashflow::Income => CashflowLabels {
+                title: "Income",
+                route: "/income",
+                canvas_id: "income-chart",
+                empty_msg: "No income in this window. Income counts inflows on \
+                            chequing/brokerage accounts (excluding transfers between \
+                            your own accounts).",
+            },
+        }
+    }
 }
 
 /// For each non-CAD currency that appears in `[start, today]`, ensure the
@@ -895,11 +952,11 @@ const RANGE_PRESETS: &[RangePreset] = &[
     },
 ];
 
-/// Build a `/spending?g=…&from=…&to=…` URL for a preset click. Preserves the
+/// Build a `<route>?g=…&from=…&to=…` URL for a preset click. Preserves the
 /// current granularity so the user doesn't lose their bucket width when
 /// changing windows. "All" emits no `from` — the server falls back to the
 /// per-granularity default, which is wide enough for a personal ledger.
-fn preset_href(g: Granularity, preset: &RangePreset, today: time::Date) -> String {
+fn preset_href(route: &str, g: Granularity, preset: &RangePreset, today: time::Date) -> String {
     let mut s = form_urlencoded::Serializer::new(String::new());
     s.append_pair("g", g.as_str());
     s.append_pair("to", &today.to_string());
@@ -907,7 +964,7 @@ fn preset_href(g: Granularity, preset: &RangePreset, today: time::Date) -> Strin
         let from = subtract_months(today, months);
         s.append_pair("from", &from.to_string());
     }
-    format!("/spending?{}", s.finish())
+    format!("{route}?{}", s.finish())
 }
 
 /// Subtract `months` calendar months from `d`. Clamps the day-of-month to
@@ -997,6 +1054,7 @@ fn layout(title: &str, body: Markup) -> Markup {
                     a href="/accounts" { "Accounts" }
                     a href="/transactions" { "Transactions" }
                     a href="/spending" { "Spending" }
+                    a href="/income" { "Income" }
                 }
                 main { (body) }
             }

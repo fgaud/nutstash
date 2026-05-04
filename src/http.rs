@@ -40,6 +40,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/transactions", get(web::transactions_page))
         .route("/spending", get(web::spending_page))
+        .route("/income", get(web::income_page))
         .with_state(state)
 }
 
@@ -1165,16 +1166,112 @@ mod tests {
         });
         let (status, body) = get_body(app, "/spending").await;
         assert_eq!(status, StatusCode::OK);
-        // Nav always has Spending.
+        // Nav always has Spending and Income.
         assert!(
             body.contains(r#"href="/spending""#),
             "nav link missing: {body}"
+        );
+        assert!(
+            body.contains(r#"href="/income""#),
+            "income nav link missing: {body}"
         );
         // Empty state (no transactions in window).
         assert!(body.contains("No spending in this window"), "body: {body}");
         assert!(
             !body.contains("<canvas"),
             "canvas should not render with empty data"
+        );
+    }
+
+    #[tokio::test]
+    async fn income_page_renders_chequing_inflow_with_own_canvas() {
+        // A positive row on a chequing account in the current month should
+        // appear in the /income Chart.js payload, under its own canvas id so
+        // the two charts can coexist in one HTML document if ever embedded
+        // together.
+        let pool = open_in_memory().await.unwrap();
+        let acct: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let today = time::OffsetDateTime::now_utc().date();
+        let posted_at = format!("{today}T12:00:00Z");
+        sqlx::query(
+            "INSERT INTO transactions (account_id, posted_at, amount, currency,
+                 description_raw, source_row_hash)
+             VALUES (?, ?, '2500.00', 'CAD', 'PAYROLL', 'in-1')",
+        )
+        .bind(acct)
+        .bind(&posted_at)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, "/income").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"id="income-chart""#),
+            "income canvas missing: {body}"
+        );
+        assert!(body.contains("Chequing"), "dataset label missing: {body}");
+        assert!(
+            body.contains("\"2500\"") || body.contains("\"2500.00\""),
+            "amount missing in chart data: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn income_page_excludes_transfers_between_user_accounts() {
+        // A -500 on chequing paired with a +500 on a brokerage on an
+        // adjacent day is a transfer: neither must show up on /income.
+        let pool = open_in_memory().await.unwrap();
+        let chequing: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let broker: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Broker', 'Wealthsimple', 'Brokerage', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        let today = time::OffsetDateTime::now_utc().date();
+        let tomorrow = today + time::Duration::days(1);
+        sqlx::query(
+            "INSERT INTO transactions (account_id, posted_at, amount, currency,
+                 description_raw, source_row_hash)
+             VALUES (?, ?, '-500.00', 'CAD', 'transfer out', 'tr-out'),
+                    (?, ?, '500.00', 'CAD', 'transfer in', 'tr-in')",
+        )
+        .bind(chequing)
+        .bind(format!("{today}T00:00:00Z"))
+        .bind(broker)
+        .bind(format!("{tomorrow}T00:00:00Z"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, "/income").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("No income in this window"),
+            "expected empty state (transfer should be filtered): {body}"
         );
     }
 
