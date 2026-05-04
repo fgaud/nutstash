@@ -2,6 +2,7 @@ pub mod cibc;
 pub mod cibc_chequing;
 pub mod cibc_chequing_pdf;
 pub mod cibc_pdf;
+pub mod eq_bank_pdf;
 pub(crate) mod pdf_common;
 pub mod rogers;
 pub mod rogers_pdf;
@@ -10,6 +11,7 @@ pub mod wise;
 
 pub use cibc_chequing_pdf::{import_cibc_chequing_pdf, import_cibc_chequing_pdf_bytes};
 pub use cibc_pdf::{import_cibc_pdf, import_cibc_pdf_bytes};
+pub use eq_bank_pdf::{import_eq_bank_pdf, import_eq_bank_pdf_bytes};
 pub use rogers_pdf::{import_rogers_pdf, import_rogers_pdf_bytes};
 
 use std::path::Path;
@@ -22,6 +24,7 @@ use sqlx::{Row, SqlitePool};
 use thiserror::Error;
 
 use crate::account::{AccountId, AccountKind, Institution};
+use crate::category::CategoryId;
 use crate::money::Currency;
 use crate::storage::StorageError;
 
@@ -96,6 +99,7 @@ pub enum ImportKind {
     CibcChequingPdf,
     WealthsimpleCsv,
     WiseCsv,
+    EqBankPdf,
 }
 
 impl ImportKind {
@@ -111,6 +115,7 @@ impl ImportKind {
         ImportKind::CibcChequingPdf,
         ImportKind::WealthsimpleCsv,
         ImportKind::WiseCsv,
+        ImportKind::EqBankPdf,
     ];
 
     /// Form/CLI value used to select this importer explicitly.
@@ -124,6 +129,7 @@ impl ImportKind {
             ImportKind::CibcChequingPdf => "cibc_chequing_pdf",
             ImportKind::WealthsimpleCsv => "wealthsimple",
             ImportKind::WiseCsv => "wise",
+            ImportKind::EqBankPdf => "eq_bank_pdf",
         }
     }
 
@@ -140,6 +146,7 @@ impl ImportKind {
             ImportKind::CibcChequingPdf => "cibc_chequing_pdf",
             ImportKind::WealthsimpleCsv => "wealthsimple_csv",
             ImportKind::WiseCsv => "wise_csv",
+            ImportKind::EqBankPdf => "eq_bank_pdf",
         }
     }
 
@@ -149,7 +156,10 @@ impl ImportKind {
     pub fn is_pdf_statement(self) -> bool {
         matches!(
             self,
-            ImportKind::RogersPdf | ImportKind::CibcPdf | ImportKind::CibcChequingPdf
+            ImportKind::RogersPdf
+                | ImportKind::CibcPdf
+                | ImportKind::CibcChequingPdf
+                | ImportKind::EqBankPdf
         )
     }
 
@@ -164,6 +174,7 @@ impl ImportKind {
             ImportKind::CibcChequingPdf => "CIBC Chequing PDF statement",
             ImportKind::WealthsimpleCsv => "Wealthsimple CSV",
             ImportKind::WiseCsv => "Wise CSV",
+            ImportKind::EqBankPdf => "EQ Bank PDF statement",
         }
     }
 }
@@ -180,6 +191,7 @@ impl FromStr for ImportKind {
             "cibc_chequing_pdf" => Ok(ImportKind::CibcChequingPdf),
             "wealthsimple" => Ok(ImportKind::WealthsimpleCsv),
             "wise" => Ok(ImportKind::WiseCsv),
+            "eq_bank_pdf" => Ok(ImportKind::EqBankPdf),
             _ => Err(()),
         }
     }
@@ -207,7 +219,10 @@ pub fn detect_source_within(
 
     for import_kind in institution.supported_importers(kind) {
         let matches = match import_kind {
-            ImportKind::RogersPdf | ImportKind::CibcPdf | ImportKind::CibcChequingPdf => is_pdf,
+            ImportKind::RogersPdf
+            | ImportKind::CibcPdf
+            | ImportKind::CibcChequingPdf
+            | ImportKind::EqBankPdf => is_pdf,
             ImportKind::RogersCsv => first_line.starts_with("Date,Posted Date"),
             // CIBC credit-card CSV has 5 columns (date, description, debit,
             // credit, card_number); chequing has 4 (no card column). Both
@@ -293,6 +308,9 @@ pub async fn import_bytes_as(
             import_wealthsimple_bytes(pool, account_id, bytes, source_name).await
         }
         ImportKind::WiseCsv => import_wise_bytes(pool, account_id, bytes, source_name).await,
+        ImportKind::EqBankPdf => {
+            import_eq_bank_pdf_bytes(pool, account_id, bytes, source_name).await
+        }
     }
 }
 
@@ -324,6 +342,10 @@ pub(crate) struct PendingInsert {
     pub(crate) description_raw: String,
     pub(crate) merchant: Option<String>,
     pub(crate) memo: String,
+    /// Optional pre-assigned category. Most importers leave this `None` —
+    /// the EQ Bank importer sets it on "Interest received" rows so those
+    /// land under the seeded `Interest` category automatically.
+    pub(crate) category_id: Option<CategoryId>,
     pub(crate) source_row_hash: String,
 }
 
@@ -658,9 +680,9 @@ pub(crate) async fn import_pending_into(
         let result = sqlx::query(
             "INSERT INTO transactions
                (account_id, posted_at, amount, currency,
-                description_raw, merchant, memo,
+                description_raw, merchant, memo, category_id,
                 import_id, source_row_hash)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(account_id, source_row_hash)
                WHERE source_row_hash IS NOT NULL
                DO NOTHING",
@@ -672,6 +694,7 @@ pub(crate) async fn import_pending_into(
         .bind(&ins.description_raw)
         .bind(&ins.merchant)
         .bind(&ins.memo)
+        .bind(ins.category_id.map(|c| c.0))
         .bind(import_id)
         .bind(&ins.source_row_hash)
         .execute(&mut *conn)

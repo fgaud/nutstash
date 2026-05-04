@@ -336,6 +336,7 @@ impl WiseRow {
             description_raw: self.description.clone(),
             merchant: self.merchant.clone(),
             memo,
+            category_id: None,
             source_row_hash: hash,
         }
     }

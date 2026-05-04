@@ -137,6 +137,7 @@ impl CibcRow {
             description_raw: self.description.clone(),
             merchant: None,
             memo,
+            category_id: None,
             source_row_hash: hash,
         }
     }

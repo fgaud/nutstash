@@ -203,6 +203,7 @@ impl WealthsimpleRow {
             description_raw: self.details.clone(),
             merchant: Some(self.details.clone()),
             memo,
+            category_id: None,
             source_row_hash: hash,
         }
     }

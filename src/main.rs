@@ -9,7 +9,8 @@ use nutstash::account::AccountId;
 use nutstash::http::{router, AppState};
 use nutstash::import::{
     import_cibc_chequing_csv, import_cibc_chequing_pdf, import_cibc_csv, import_cibc_pdf,
-    import_rogers_csv, import_rogers_pdf, import_wealthsimple_csv, import_wise_csv,
+    import_eq_bank_pdf, import_rogers_csv, import_rogers_pdf, import_wealthsimple_csv,
+    import_wise_csv,
 };
 use sqlx::SqlitePool;
 use tower_http::trace::TraceLayer;
@@ -112,6 +113,14 @@ enum ImportSource {
         #[arg(long)]
         account_id: i64,
         /// Path to the CSV file.
+        file: PathBuf,
+    },
+    /// Import an EQ Bank HISA/chequing PDF statement.
+    EqBankPdf {
+        /// Target account id. Must be an existing EQ Bank Cash account.
+        #[arg(long)]
+        account_id: i64,
+        /// Path to the PDF file.
         file: PathBuf,
     },
 }
@@ -295,6 +304,18 @@ async fn run(cmd: Command, pool: &SqlitePool, out: &mut dyn Write) -> anyhow::Re
             writeln!(
                 out,
                 "wise: total={} inserted={} skipped_duplicates={}",
+                summary.total, summary.inserted, summary.skipped_duplicates
+            )?;
+        }
+        Command::Import {
+            source: ImportSource::EqBankPdf { account_id, file },
+        } => {
+            let summary = import_eq_bank_pdf(pool, AccountId(account_id), &file)
+                .await
+                .with_context(|| format!("import eq bank pdf {}", file.display()))?;
+            writeln!(
+                out,
+                "eq_bank_pdf: total={} inserted={} skipped_duplicates={}",
                 summary.total, summary.inserted, summary.skipped_duplicates
             )?;
         }

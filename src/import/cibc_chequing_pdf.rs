@@ -228,6 +228,7 @@ impl PdfRow {
             description_raw: self.description.clone(),
             merchant: None,
             memo: "chequing (pdf)".to_string(),
+            category_id: None,
             source_row_hash: hash,
         }
     }

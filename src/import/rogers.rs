@@ -141,6 +141,7 @@ impl RogersRow {
             description_raw: self.merchant.clone(),
             merchant: Some(self.merchant.clone()),
             memo,
+            category_id: None,
             source_row_hash: hash,
         }
     }

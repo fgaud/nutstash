@@ -35,6 +35,10 @@ pub enum Institution {
     Wealthsimple,
     #[strum(serialize = "Wise")]
     Wise,
+    /// Equitable Bank's online cash / HISA product.
+    #[serde(rename = "EQBank")]
+    #[strum(serialize = "EQBank")]
+    EqBank,
 }
 
 impl Institution {
@@ -43,6 +47,7 @@ impl Institution {
         Institution::Cibc,
         Institution::Wealthsimple,
         Institution::Wise,
+        Institution::EqBank,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -51,6 +56,7 @@ impl Institution {
             Institution::Cibc => "CIBC",
             Institution::Wealthsimple => "Wealthsimple",
             Institution::Wise => "Wise",
+            Institution::EqBank => "EQBank",
         }
     }
 
@@ -70,6 +76,7 @@ impl Institution {
             Institution::Cibc => &[AccountKind::CreditCard, AccountKind::Cash],
             Institution::Wealthsimple => &[AccountKind::CreditCard],
             Institution::Wise => &[AccountKind::Cash],
+            Institution::EqBank => &[AccountKind::Cash],
         }
     }
 
@@ -97,6 +104,7 @@ impl Institution {
             }
             (Institution::Wealthsimple, AccountKind::CreditCard) => &[ImportKind::WealthsimpleCsv],
             (Institution::Wise, AccountKind::Cash) => &[ImportKind::WiseCsv],
+            (Institution::EqBank, AccountKind::Cash) => &[ImportKind::EqBankPdf],
             _ => &[],
         }
     }

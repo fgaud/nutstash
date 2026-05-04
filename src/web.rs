@@ -49,7 +49,10 @@ fn import_accept_for(importers: &[ImportKind]) -> String {
                     parts.push("text/csv");
                 }
             }
-            ImportKind::RogersPdf | ImportKind::CibcPdf | ImportKind::CibcChequingPdf => {
+            ImportKind::RogersPdf
+            | ImportKind::CibcPdf
+            | ImportKind::CibcChequingPdf
+            | ImportKind::EqBankPdf => {
                 if !parts.contains(&".pdf") {
                     parts.push(".pdf");
                     parts.push("application/pdf");

@@ -112,6 +112,7 @@ impl CibcChequingRow {
             description_raw: self.description.clone(),
             merchant: None,
             memo: "chequing".to_string(),
+            category_id: None,
             source_row_hash: hash,
         }
     }

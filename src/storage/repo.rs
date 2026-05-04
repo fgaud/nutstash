@@ -421,7 +421,10 @@ pub async fn cashflow_by_bucket_cad(
     let transfer_ids = detect_transfer_ids(pool).await?;
 
     // Transactions in window plus the account's kind (to decide which sign
-    // counts) and name (for the chart legend).
+    // counts) and name (for the chart legend). Category kind is joined
+    // optionally so Income mode can exclude interest/dividend rows — those
+    // represent passive returns on capital, not earned money, and the user
+    // wants /income to track earned money only.
     let txn_rows = sqlx::query(
         "SELECT t.id AS txn_id,
                 t.account_id,
@@ -429,9 +432,11 @@ pub async fn cashflow_by_bucket_cad(
                 a.kind AS account_kind,
                 CAST(t.amount AS TEXT) AS amount,
                 t.currency,
-                substr(t.posted_at, 1, 10) AS posted_date
+                substr(t.posted_at, 1, 10) AS posted_date,
+                c.kind AS category_kind
          FROM transactions t
          JOIN accounts a ON a.id = t.account_id
+         LEFT JOIN categories c ON c.id = t.category_id
          WHERE substr(t.posted_at, 1, 10) >= ?1
            AND substr(t.posted_at, 1, 10) <= ?2",
     )
@@ -473,6 +478,17 @@ pub async fn cashflow_by_bucket_cad(
         let fmt = format_description!("[year]-[month]-[day]");
         let date = Date::parse(&date_s, fmt)
             .map_err(|e| StorageError::Decode(format!("invalid posted_date {date_s:?}: {e}")))?;
+        let category_kind: Option<String> = row.get("category_kind");
+
+        // `/income` is earned income only — interest and dividend rows
+        // represent passive returns on capital and are plotted
+        // separately. Excluding here (rather than in the spending path)
+        // keeps spending totals intact.
+        if direction == Cashflow::Income
+            && category_kind.as_deref() == Some("interest_and_dividends")
+        {
+            continue;
+        }
 
         let magnitude = match (direction, kind) {
             // Spending: CC charge (positive) or asset withdrawal (negative).
@@ -1743,6 +1759,75 @@ mod tests {
         assert_eq!(got.series.len(), 1);
         assert_eq!(got.series[0].account_name, "Chequing");
         assert_eq!(got.series[0].data, vec![dec("2500.00")]);
+    }
+
+    #[tokio::test]
+    async fn income_excludes_rows_tagged_interest_and_dividends() {
+        // A row categorized as `interest_and_dividends` (HISA interest,
+        // brokerage dividends) represents passive return on capital, not
+        // earned income. /income totals must skip it so the chart shows
+        // earned money only.
+        let pool = open_in_memory().await.unwrap();
+        let chequing: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        // Interest category id is seeded by migration 0010.
+        let interest_cat: i64 = sqlx::query(
+            "SELECT id FROM categories
+             WHERE parent_id IS NULL
+               AND name = 'Interest'
+               AND kind = 'interest_and_dividends'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+
+        // Salary: earned, counts.
+        seed_spend_txn(
+            &pool,
+            chequing,
+            "2026-03-05T00:00:00Z",
+            "2000.00",
+            "CAD",
+            "salary",
+        )
+        .await;
+        // Interest row: tagged to the seeded Interest category.
+        sqlx::query(
+            "INSERT INTO transactions
+               (account_id, posted_at, amount, currency,
+                description_raw, source_row_hash, category_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(chequing)
+        .bind("2026-03-31T00:00:00Z")
+        .bind("10.00")
+        .bind("CAD")
+        .bind("Interest received")
+        .bind("seed-interest")
+        .bind(interest_cat)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let got = cashflow_by_bucket_cad(
+            &pool,
+            Cashflow::Income,
+            Granularity::Month,
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.series.len(), 1);
+        // 2000 only — the 10.00 interest row is excluded.
+        assert_eq!(got.series[0].data, vec![dec("2000.00")]);
     }
 
     #[tokio::test]
