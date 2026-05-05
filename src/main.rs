@@ -10,7 +10,7 @@ use nutstash::http::{router, AppState};
 use nutstash::import::{
     import_cibc_chequing_csv, import_cibc_chequing_pdf, import_cibc_csv, import_cibc_pdf,
     import_eq_bank_pdf, import_rogers_csv, import_rogers_pdf, import_wealthsimple_csv,
-    import_wise_csv,
+    import_wealthsimple_statement_csv, import_wise_csv,
 };
 use sqlx::SqlitePool;
 use tower_http::trace::TraceLayer;
@@ -102,6 +102,15 @@ enum ImportSource {
     /// Import a Wealthsimple credit-card CSV export.
     Wealthsimple {
         /// Target account id. Must be an existing CAD account.
+        #[arg(long)]
+        account_id: i64,
+        /// Path to the CSV file.
+        file: PathBuf,
+    },
+    /// Import a Wealthsimple monthly statement CSV (Cash, Investment, USD HISA).
+    WealthsimpleStatement {
+        /// Target account id. Must be an existing Wealthsimple Cash or
+        /// Investment account; currency matches the CSV's per-row currency.
         #[arg(long)]
         account_id: i64,
         /// Path to the CSV file.
@@ -292,6 +301,18 @@ async fn run(cmd: Command, pool: &SqlitePool, out: &mut dyn Write) -> anyhow::Re
             writeln!(
                 out,
                 "wealthsimple: total={} inserted={} skipped_duplicates={}",
+                summary.total, summary.inserted, summary.skipped_duplicates
+            )?;
+        }
+        Command::Import {
+            source: ImportSource::WealthsimpleStatement { account_id, file },
+        } => {
+            let summary = import_wealthsimple_statement_csv(pool, AccountId(account_id), &file)
+                .await
+                .with_context(|| format!("import wealthsimple statement csv {}", file.display()))?;
+            writeln!(
+                out,
+                "wealthsimple_statement: total={} inserted={} skipped_duplicates={}",
                 summary.total, summary.inserted, summary.skipped_duplicates
             )?;
         }
@@ -574,6 +595,57 @@ mod tests {
 
         let mut out2 = Vec::<u8>::new();
         let err = run(cibc_cmd(acct, file), &pool, &mut out2)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("file already imported"),
+            "chain: {err:#}"
+        );
+    }
+
+    fn wealthsimple_statement_cmd(account_id: i64, file: PathBuf) -> Command {
+        Command::Import {
+            source: ImportSource::WealthsimpleStatement { account_id, file },
+        }
+    }
+
+    async fn seed_wealthsimple_cash_account(pool: &SqlitePool, currency: &str) -> i64 {
+        sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency)
+             VALUES ('WS Cash', 'Wealthsimple', 'Cash', ?)
+             RETURNING id",
+        )
+        .bind(currency)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .get(0)
+    }
+
+    #[tokio::test]
+    async fn import_wealthsimple_statement_prints_summary_then_rejects_reimport() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = seed_wealthsimple_cash_account(&pool, "CAD").await;
+        let file = fixture_path("wealthsimple_statement_cad_cash_sample.csv");
+
+        let mut out = Vec::<u8>::new();
+        run(
+            wealthsimple_statement_cmd(acct, file.clone()),
+            &pool,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(
+            stdout.contains("wealthsimple_statement: total=6"),
+            "stdout: {stdout}"
+        );
+        assert!(stdout.contains("inserted=6"), "stdout: {stdout}");
+        assert!(stdout.contains("skipped_duplicates=0"), "stdout: {stdout}");
+
+        let mut out2 = Vec::<u8>::new();
+        let err = run(wealthsimple_statement_cmd(acct, file), &pool, &mut out2)
             .await
             .unwrap_err();
         assert!(

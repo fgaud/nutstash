@@ -17,6 +17,11 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("decode error: {0}")]
     Decode(String),
+    /// The caller passed a (kind, registration) pair that violates the
+    /// invariant enforced by the DB CHECK: `CreditCard` accounts carry
+    /// no registration; `Cash` and `Investment` accounts carry one.
+    #[error("invalid account: {0}")]
+    InvalidAccount(String),
 }
 
 /// Open (or create) a SQLite database at `path`, run migrations, return the pool.

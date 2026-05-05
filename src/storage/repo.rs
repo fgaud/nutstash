@@ -4,6 +4,7 @@ use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 use time::{Date, Duration, OffsetDateTime};
 
+use crate::account::Registration;
 use crate::storage::StorageError;
 use crate::{Account, AccountId, AccountKind, Currency, Institution};
 
@@ -349,10 +350,10 @@ pub struct BucketedCashflow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cashflow {
     /// "How much did I spend": CreditCard charges (`amount > 0`) and
-    /// Cash/Brokerage withdrawals (`amount < 0`), converted to positive
+    /// Cash/Investment withdrawals (`amount < 0`), converted to positive
     /// CAD magnitudes.
     Spending,
-    /// "How much did I earn": Cash/Brokerage inflows (`amount > 0`) only.
+    /// "How much did I earn": Cash/Investment inflows (`amount > 0`) only.
     /// Credit-card refunds and payments are excluded — they're either
     /// reimbursements for spending or transfers, not new money in.
     Income,
@@ -414,8 +415,9 @@ pub async fn cashflow_by_bucket_cad(
 
     // Pairs of transactions that cancel each other across the user's own
     // accounts — excluded from both spending and income so a credit-card
-    // payment doesn't show up as an outflow on the chequing side and a
-    // brokerage contribution doesn't count as "income" on the brokerage.
+    // payment doesn't show up as an outflow on the chequing side and an
+    // investment contribution doesn't count as "income" on the investment
+    // account.
     // The pair detection scans the whole table (not just the window) so a
     // pair straddling the window boundary is still caught.
     let transfer_ids = detect_transfer_ids(pool).await?;
@@ -480,12 +482,16 @@ pub async fn cashflow_by_bucket_cad(
             .map_err(|e| StorageError::Decode(format!("invalid posted_date {date_s:?}: {e}")))?;
         let category_kind: Option<String> = row.get("category_kind");
 
-        // `/income` is earned income only — interest and dividend rows
-        // represent passive returns on capital and are plotted
+        // `/income` is earned income only — interest/dividend rows are
+        // passive returns on capital, and rewards/grants (RESP grants,
+        // giveaways, fee refunds) are windfalls. Both are plotted
         // separately. Excluding here (rather than in the spending path)
         // keeps spending totals intact.
         if direction == Cashflow::Income
-            && category_kind.as_deref() == Some("interest_and_dividends")
+            && matches!(
+                category_kind.as_deref(),
+                Some("interest_and_dividends") | Some("rewards_and_grants")
+            )
         {
             continue;
         }
@@ -493,14 +499,14 @@ pub async fn cashflow_by_bucket_cad(
         let magnitude = match (direction, kind) {
             // Spending: CC charge (positive) or asset withdrawal (negative).
             (Cashflow::Spending, AccountKind::CreditCard) if amount.is_sign_positive() => amount,
-            (Cashflow::Spending, AccountKind::Cash | AccountKind::Brokerage)
+            (Cashflow::Spending, AccountKind::Cash | AccountKind::Investment)
                 if amount.is_sign_negative() =>
             {
                 -amount
             }
             // Income: asset inflow only. Credit-card refunds aren't "income" —
             // they reverse spending that already showed up.
-            (Cashflow::Income, AccountKind::Cash | AccountKind::Brokerage)
+            (Cashflow::Income, AccountKind::Cash | AccountKind::Investment)
                 if amount.is_sign_positive() =>
             {
                 amount
@@ -554,11 +560,11 @@ pub async fn cashflow_by_bucket_cad(
 ///
 /// Matching rules (greedy; each row pairs at most once):
 ///
-/// - **Asset ↔ asset** (Cash/Brokerage → Cash/Brokerage): a negative row on
-///   account A pairs with a positive row on account B of equal magnitude
-///   and same currency, posted within ±3 days. Covers chequing → brokerage
+/// - **Asset ↔ asset** (Cash/Investment → Cash/Investment): a negative row
+///   on account A pairs with a positive row on account B of equal magnitude
+///   and same currency, posted within ±3 days. Covers chequing → investment
 ///   contributions, inter-bank transfers, etc.
-/// - **Asset → CreditCard payment** (Cash/Brokerage → CreditCard): a
+/// - **Asset → CreditCard payment** (Cash/Investment → CreditCard): a
 ///   negative row on an asset account pairs with a negative row (payment)
 ///   on a CC of equal magnitude and same currency, posted within ±3 days.
 ///   CC payments are stored as negative (money returned to the issuer).
@@ -642,8 +648,8 @@ pub(crate) async fn detect_transfer_ids(
     // → Vec<row_idx>`. `Role` distinguishes an asset inflow from a
     // CC payment, which cancel opposite roles.
     //
-    // For an asset outflow (`amount < 0` on Cash/Brokerage), the partner is
-    // either an asset inflow (`amount > 0` on Cash/Brokerage) on a different
+    // For an asset outflow (`amount < 0` on Cash/Investment), the partner is
+    // either an asset inflow (`amount > 0` on Cash/Investment) on a different
     // account, or a CC payment (`amount < 0` on CreditCard) on a different
     // account. Iterate outflows first, consume counterpart rows from the
     // index as they match.
@@ -657,7 +663,7 @@ pub(crate) async fn detect_transfer_ids(
     let mut index: HashMap<(Currency, Decimal, Role), Vec<usize>> = HashMap::new();
     for (i, r) in parsed.iter().enumerate() {
         let role = match (r.kind, r.amount.is_sign_positive(), r.amount.is_zero()) {
-            (AccountKind::Cash | AccountKind::Brokerage, true, false) => Role::AssetInflow,
+            (AccountKind::Cash | AccountKind::Investment, true, false) => Role::AssetInflow,
             (AccountKind::CreditCard, false, false) => Role::CcPayment,
             _ => continue,
         };
@@ -673,7 +679,7 @@ pub(crate) async fn detect_transfer_ids(
     for (i, r) in parsed.iter().enumerate() {
         // Only drive from asset outflows — guarantees each pair is visited
         // from one side and avoids double-matching.
-        let is_asset_outflow = matches!(r.kind, AccountKind::Cash | AccountKind::Brokerage)
+        let is_asset_outflow = matches!(r.kind, AccountKind::Cash | AccountKind::Investment)
             && r.amount.is_sign_negative();
         if !is_asset_outflow || matched.contains(&r.id) {
             continue;
@@ -784,25 +790,51 @@ pub async fn list_transactions(
         .collect()
 }
 
+/// Enforce the `(kind, registration)` invariant in Rust so a bad pairing
+/// returns `InvalidAccount` rather than surfacing as a raw SQLite CHECK
+/// error. Handlers translate this into a user-facing validation message.
+fn validate_registration(
+    kind: AccountKind,
+    registration: Option<Registration>,
+) -> Result<(), StorageError> {
+    match (kind, registration) {
+        (AccountKind::CreditCard, Some(_)) => Err(StorageError::InvalidAccount(
+            "credit-card accounts do not carry a registration".to_string(),
+        )),
+        (AccountKind::Cash | AccountKind::Investment, None) => Err(StorageError::InvalidAccount(
+            "cash and investment accounts require a registration".to_string(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Insert a new account and return its id. `name` is stored verbatim after
-/// trimming. `institution` is the closed-list enum whose profile decides
-/// `currency` and `multi_currency` — callers don't supply those directly, so
-/// the two stay in lockstep with the institution.
+/// trimming. `currency` is chosen by the caller (the web form narrows it to
+/// `institution.supported_currencies()`); `multi_currency` is derived from
+/// `institution` so the per-row currency flag stays in lockstep with the
+/// institution profile. `registration` must be `Some(_)` for Cash/Investment
+/// and `None` for CreditCard — enforced by [`validate_registration`] before
+/// the INSERT, so a bad pairing surfaces as `InvalidAccount` instead of a
+/// raw SQLite CHECK failure.
 pub async fn create_account(
     pool: &SqlitePool,
     name: &str,
     institution: Institution,
     kind: AccountKind,
+    currency: Currency,
+    registration: Option<Registration>,
 ) -> Result<AccountId, StorageError> {
+    validate_registration(kind, registration)?;
     let id: i64 = sqlx::query(
-        "INSERT INTO accounts (name, institution, kind, currency, multi_currency)
-         VALUES (?, ?, ?, ?, ?) RETURNING id",
+        "INSERT INTO accounts (name, institution, kind, currency, multi_currency, registration)
+         VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(name.trim())
     .bind(institution.as_str())
     .bind(kind.to_string())
-    .bind(institution.default_currency().code())
+    .bind(currency.code())
     .bind(institution.is_multi_currency() as i64)
+    .bind(registration.map(|r| r.to_string()))
     .fetch_one(pool)
     .await?
     .get(0);
@@ -810,24 +842,31 @@ pub async fn create_account(
 }
 
 /// Update an existing account's mutable fields. Returns `Ok(false)` if no
-/// row matched `id`. Currency and `multi_currency` are re-derived from
-/// `institution` so changing institution flips both together.
+/// row matched `id`. `multi_currency` is re-derived from `institution` so
+/// changing institution flips it; `currency` and `registration` are
+/// supplied by the caller and subject to the same `(kind, registration)`
+/// invariant as `create_account`.
 pub async fn update_account(
     pool: &SqlitePool,
     id: AccountId,
     name: &str,
     institution: Institution,
     kind: AccountKind,
+    currency: Currency,
+    registration: Option<Registration>,
 ) -> Result<bool, StorageError> {
+    validate_registration(kind, registration)?;
     let result = sqlx::query(
-        "UPDATE accounts SET name = ?, institution = ?, kind = ?, currency = ?, multi_currency = ?
+        "UPDATE accounts SET name = ?, institution = ?, kind = ?, currency = ?,
+                             multi_currency = ?, registration = ?
          WHERE id = ?",
     )
     .bind(name.trim())
     .bind(institution.as_str())
     .bind(kind.to_string())
-    .bind(institution.default_currency().code())
+    .bind(currency.code())
     .bind(institution.is_multi_currency() as i64)
+    .bind(registration.map(|r| r.to_string()))
     .bind(id.0)
     .execute(pool)
     .await?;
@@ -853,12 +892,23 @@ pub async fn delete_account(pool: &SqlitePool, id: AccountId) -> Result<bool, St
     Ok(result.rows_affected() == 1)
 }
 
+fn decode_registration(raw: Option<String>) -> Result<Option<Registration>, StorageError> {
+    match raw {
+        None => Ok(None),
+        Some(s) => s
+            .parse::<Registration>()
+            .map(Some)
+            .map_err(|_| StorageError::Decode(format!("unknown registration {s:?}"))),
+    }
+}
+
 pub async fn get_account(
     pool: &SqlitePool,
     id: AccountId,
 ) -> Result<Option<Account>, StorageError> {
     let row = sqlx::query(
-        "SELECT id, name, institution, kind, currency, multi_currency, opened_at, closed_at
+        "SELECT id, name, institution, kind, currency, multi_currency,
+                registration, opened_at, closed_at
          FROM accounts WHERE id = ?",
     )
     .bind(id.0)
@@ -879,6 +929,7 @@ pub async fn get_account(
         .parse()
         .map_err(|_| StorageError::Decode(format!("unknown institution {institution_str:?}")))?;
     let multi_currency: i64 = row.get("multi_currency");
+    let registration = decode_registration(row.get("registration"))?;
     let opened_at: Option<String> = row.get("opened_at");
     let closed_at: Option<String> = row.get("closed_at");
     Ok(Some(Account {
@@ -888,6 +939,7 @@ pub async fn get_account(
         kind,
         currency,
         multi_currency: multi_currency != 0,
+        registration,
         opened_at: parse_dt(opened_at.as_deref())?,
         closed_at: parse_dt(closed_at.as_deref())?,
     }))
@@ -895,7 +947,8 @@ pub async fn get_account(
 
 pub async fn list_accounts(pool: &SqlitePool) -> Result<Vec<Account>, StorageError> {
     let rows = sqlx::query(
-        "SELECT id, name, institution, kind, currency, multi_currency, opened_at, closed_at
+        "SELECT id, name, institution, kind, currency, multi_currency,
+                registration, opened_at, closed_at
          FROM accounts ORDER BY name",
     )
     .fetch_all(pool)
@@ -916,6 +969,7 @@ pub async fn list_accounts(pool: &SqlitePool) -> Result<Vec<Account>, StorageErr
                 StorageError::Decode(format!("unknown institution {institution_str:?}"))
             })?;
             let multi_currency: i64 = row.get("multi_currency");
+            let registration = decode_registration(row.get("registration"))?;
             let opened_at: Option<String> = row.get("opened_at");
             let closed_at: Option<String> = row.get("closed_at");
             Ok(Account {
@@ -925,6 +979,7 @@ pub async fn list_accounts(pool: &SqlitePool) -> Result<Vec<Account>, StorageErr
                 kind,
                 currency,
                 multi_currency: multi_currency != 0,
+                registration,
                 opened_at: parse_dt(opened_at.as_deref())?,
                 closed_at: parse_dt(closed_at.as_deref())?,
             })
@@ -945,14 +1000,23 @@ mod tests {
         currency: &str,
         opened_at: Option<&str>,
     ) {
+        // Registration is the DB-CHECK-satisfying default: NULL for
+        // CreditCard, 'NonRegistered' otherwise. Tests that need a
+        // specific registration should build their own INSERT.
+        let registration = if kind == "CreditCard" {
+            None
+        } else {
+            Some("NonRegistered")
+        };
         sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency, opened_at)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO accounts (name, institution, kind, currency, registration, opened_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(name)
         .bind(institution)
         .bind(kind)
         .bind(currency)
+        .bind(registration)
         .bind(opened_at)
         .execute(pool)
         .await
@@ -1073,12 +1137,27 @@ mod tests {
     #[tokio::test]
     async fn update_account_overwrites_mutable_fields() {
         let pool = open_in_memory().await.unwrap();
-        let id = create_account(&pool, "Old", Institution::Cibc, AccountKind::Cash)
-            .await
-            .unwrap();
-        let changed = update_account(&pool, id, "New", Institution::Wise, AccountKind::Cash)
-            .await
-            .unwrap();
+        let id = create_account(
+            &pool,
+            "Old",
+            Institution::Cibc,
+            AccountKind::Cash,
+            Currency::Cad,
+            Some(Registration::NonRegistered),
+        )
+        .await
+        .unwrap();
+        let changed = update_account(
+            &pool,
+            id,
+            "New",
+            Institution::Wise,
+            AccountKind::Cash,
+            Currency::Cad,
+            Some(Registration::NonRegistered),
+        )
+        .await
+        .unwrap();
         assert!(changed);
         let got = get_account(&pool, id).await.unwrap().unwrap();
         assert_eq!(got.name, "New");
@@ -1088,6 +1167,7 @@ mod tests {
         // declared currency — proves the institution drives both.
         assert_eq!(got.currency.code(), "CAD");
         assert!(got.multi_currency);
+        assert_eq!(got.registration, Some(Registration::NonRegistered));
     }
 
     #[tokio::test]
@@ -1099,6 +1179,8 @@ mod tests {
             "X",
             Institution::Rogers,
             AccountKind::CreditCard,
+            Currency::Cad,
+            None,
         )
         .await
         .unwrap();
@@ -1106,14 +1188,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_account_rejects_registration_on_credit_card() {
+        let pool = open_in_memory().await.unwrap();
+        let err = create_account(
+            &pool,
+            "Card",
+            Institution::Rogers,
+            AccountKind::CreditCard,
+            Currency::Cad,
+            Some(Registration::Tfsa),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, StorageError::InvalidAccount(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_account_rejects_missing_registration_for_cash() {
+        let pool = open_in_memory().await.unwrap();
+        let err = create_account(
+            &pool,
+            "Chequing",
+            Institution::Cibc,
+            AccountKind::Cash,
+            Currency::Cad,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, StorageError::InvalidAccount(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_account_rejects_missing_registration_for_investment() {
+        let pool = open_in_memory().await.unwrap();
+        let err = create_account(
+            &pool,
+            "RRSP",
+            Institution::Wealthsimple,
+            AccountKind::Investment,
+            Currency::Cad,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, StorageError::InvalidAccount(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_account_rejects_cross_kind_registration_mismatch() {
+        let pool = open_in_memory().await.unwrap();
+        let id = create_account(
+            &pool,
+            "Old",
+            Institution::Wealthsimple,
+            AccountKind::Investment,
+            Currency::Cad,
+            Some(Registration::Rrsp),
+        )
+        .await
+        .unwrap();
+        // Switching kind to CreditCard while leaving registration populated
+        // must fail — matches the DB CHECK.
+        let err = update_account(
+            &pool,
+            id,
+            "Old",
+            Institution::Wealthsimple,
+            AccountKind::CreditCard,
+            Currency::Cad,
+            Some(Registration::Rrsp),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, StorageError::InvalidAccount(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn delete_account_removes_account_and_its_transactions() {
         let pool = open_in_memory().await.unwrap();
-        let a = create_account(&pool, "A", Institution::Rogers, AccountKind::CreditCard)
-            .await
-            .unwrap();
-        let b = create_account(&pool, "B", Institution::Cibc, AccountKind::CreditCard)
-            .await
-            .unwrap();
+        let a = create_account(
+            &pool,
+            "A",
+            Institution::Rogers,
+            AccountKind::CreditCard,
+            Currency::Cad,
+            None,
+        )
+        .await
+        .unwrap();
+        let b = create_account(
+            &pool,
+            "B",
+            Institution::Cibc,
+            AccountKind::CreditCard,
+            Currency::Cad,
+            None,
+        )
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO transactions (account_id, posted_at, amount, currency, description_raw)
              VALUES (?, '2026-03-15T00:00:00Z', '1.00', 'CAD', 'a'),
@@ -1282,8 +1467,8 @@ mod tests {
         // sum of every transaction.
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('A', 'CIBC', 'Cash', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('A', 'CIBC', 'Cash', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1362,8 +1547,8 @@ mod tests {
         // bypassing the PDF anchor logic.
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency, multi_currency)
-             VALUES ('Wise', 'Wise', 'Cash', 'CAD', 1) RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, multi_currency, registration)
+             VALUES ('Wise', 'Wise', 'Cash', 'CAD', 1, 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1403,8 +1588,8 @@ mod tests {
         // importer targets Wise), the anchor must not add itself in.
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency, multi_currency)
-             VALUES ('Wise', 'Wise', 'Cash', 'CAD', 1) RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, multi_currency, registration)
+             VALUES ('Wise', 'Wise', 'Cash', 'CAD', 1, 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1637,8 +1822,8 @@ mod tests {
         // are not.
         let pool = open_in_memory().await.unwrap();
         let acct: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1712,8 +1897,8 @@ mod tests {
         // as income either.
         let pool = open_in_memory().await.unwrap();
         let chequing: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1764,13 +1949,13 @@ mod tests {
     #[tokio::test]
     async fn income_excludes_rows_tagged_interest_and_dividends() {
         // A row categorized as `interest_and_dividends` (HISA interest,
-        // brokerage dividends) represents passive return on capital, not
+        // investment dividends) represents passive return on capital, not
         // earned income. /income totals must skip it so the chart shows
         // earned money only.
         let pool = open_in_memory().await.unwrap();
         let chequing: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1831,21 +2016,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detect_transfers_pairs_chequing_to_brokerage() {
-        // Classic contribution: -500 on chequing on Mar 5, +500 on brokerage
+    async fn income_excludes_rows_tagged_rewards_and_grants() {
+        // A row tagged `rewards_and_grants` (RESP grant, account-opening
+        // giveaway, fee refund) is a windfall, not earned income.
+        // /income totals must skip it alongside interest/dividends.
+        let pool = open_in_memory().await.unwrap();
+        let chequing: i64 = sqlx::query(
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Chequing', 'Wealthsimple', 'Cash', 'CAD', 'NonRegistered') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        // Rewards & grants root is seeded by migration 0011.
+        let rewards_cat: i64 = sqlx::query(
+            "SELECT id FROM categories
+             WHERE parent_id IS NULL
+               AND name = 'Rewards & grants'
+               AND kind = 'rewards_and_grants'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+
+        seed_spend_txn(
+            &pool,
+            chequing,
+            "2026-03-05T00:00:00Z",
+            "2000.00",
+            "CAD",
+            "salary",
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO transactions
+               (account_id, posted_at, amount, currency,
+                description_raw, source_row_hash, category_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(chequing)
+        .bind("2026-03-26T00:00:00Z")
+        .bind("50.00")
+        .bind("CAD")
+        .bind("Grant payment")
+        .bind("seed-grant")
+        .bind(rewards_cat)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let got = cashflow_by_bucket_cad(
+            &pool,
+            Cashflow::Income,
+            Granularity::Month,
+            date!(2026 - 03 - 01),
+            date!(2026 - 03 - 31),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.series.len(), 1);
+        assert_eq!(got.series[0].data, vec![dec("2000.00")]);
+    }
+
+    #[tokio::test]
+    async fn detect_transfers_pairs_chequing_to_investment() {
+        // Classic contribution: -500 on chequing on Mar 5, +500 on investment
         // on Mar 6. Both rows must be flagged and excluded from spending.
         let pool = open_in_memory().await.unwrap();
         let chequing: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
         .unwrap()
         .get(0);
         let broker: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Wealthsimple', 'Wealthsimple', 'Brokerage', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Wealthsimple', 'Wealthsimple', 'Investment', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1877,7 +2127,7 @@ mod tests {
         .unwrap();
         assert!(spending.series.is_empty(), "got {:?}", spending.series);
 
-        // Income should not include the brokerage inflow.
+        // Income should not include the investment inflow.
         let income = cashflow_by_bucket_cad(
             &pool,
             Cashflow::Income,
@@ -1896,8 +2146,8 @@ mod tests {
         // payment. Both must drop out of spending.
         let pool = open_in_memory().await.unwrap();
         let chequing: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -1951,20 +2201,20 @@ mod tests {
 
     #[tokio::test]
     async fn detect_transfers_leaves_unpaired_rows_alone() {
-        // -500 on chequing and +600 on brokerage aren't a pair (different
+        // -500 on chequing and +600 on investment aren't a pair (different
         // magnitudes). The chequing row still shows up as spending.
         let pool = open_in_memory().await.unwrap();
         let chequing: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
         .unwrap()
         .get(0);
         let broker: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Broker', 'Wealthsimple', 'Brokerage', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Broker', 'Wealthsimple', 'Investment', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -2007,20 +2257,20 @@ mod tests {
 
     #[tokio::test]
     async fn detect_transfers_ignores_rows_outside_date_tolerance() {
-        // -500 on chequing on Mar 1, +500 on brokerage on Mar 15 — 14 days
+        // -500 on chequing on Mar 1, +500 on investment on Mar 15 — 14 days
         // apart, well past the ±3-day tolerance. Not a pair.
         let pool = open_in_memory().await.unwrap();
         let chequing: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
         .unwrap()
         .get(0);
         let broker: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Broker', 'Wealthsimple', 'Brokerage', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Broker', 'Wealthsimple', 'Investment', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -2047,8 +2297,8 @@ mod tests {
         // (that's a refund/reversal, not a transfer).
         let pool = open_in_memory().await.unwrap();
         let chequing: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
@@ -2078,21 +2328,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detect_transfers_pairs_brokerage_to_brokerage() {
-        // Moving $200 from one brokerage to another is still a transfer —
+    async fn detect_transfers_pairs_investment_to_investment() {
+        // Moving $200 from one investment to another is still a transfer —
         // neither leg should count as spending or income.
         let pool = open_in_memory().await.unwrap();
         let a: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Broker A', 'Wealthsimple', 'Brokerage', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Broker A', 'Wealthsimple', 'Investment', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
         .unwrap()
         .get(0);
         let b: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Broker B', 'Wealthsimple', 'Brokerage', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Broker B', 'Wealthsimple', 'Investment', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await

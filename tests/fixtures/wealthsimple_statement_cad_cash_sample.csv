@@ -1,0 +1,8 @@
+"date","transaction","description","amount","balance","currency"
+"2026-03-01","EFT","Deposit (executed at 2026-03-01)","1000.00","1000.00","CAD"
+"2026-03-05","AFT_OUT","Rent payment (executed at 2026-03-05)","-500.00","500.00","CAD"
+"2026-03-10","INT","Interest earned","5.00","505.00","CAD"
+"2026-03-15","GIVEAWAY","Account opening bonus (executed at 2026-03-15)","25.00","530.00","CAD"
+"2026-03-20","REFUND","Fee refund (executed at 2026-03-20)","10.00","540.00","CAD"
+"2026-03-25","MONEY_MOVEMENT_IN","Deposit","100.00","640.00","CAD"
+"","","","","",""

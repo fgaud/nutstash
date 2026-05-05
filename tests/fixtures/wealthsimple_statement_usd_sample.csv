@@ -1,0 +1,5 @@
+"date","transaction","description","amount","balance","currency"
+"2025-12-01","INT","Interest earned","40.00","40.00","USD"
+"2025-12-15","MONEY_MOVEMENT_IN","Deposit","1000.00","1040.00","USD"
+"2025-12-28","AFT_OUT","Withdrawal (executed at 2025-12-28)","-100.00","940.00","USD"
+"","","","","",""

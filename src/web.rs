@@ -13,13 +13,24 @@ use time::OffsetDateTime;
 use crate::http::{AppState, WebError};
 use crate::import::ImportKind;
 use crate::storage::repo::{self, AccountBalance, Cashflow, Granularity, TransactionListItem};
-use crate::{Account, AccountId, AccountKind, Currency, Institution};
+use crate::{Account, AccountId, AccountKind, Currency, Institution, Registration};
 
 const ALL_KINDS: &[AccountKind] = &[
     AccountKind::Cash,
     AccountKind::CreditCard,
-    AccountKind::Brokerage,
+    AccountKind::Investment,
 ];
+
+/// `AccountKind`s that require (and accept) a `Registration`. The JS
+/// narrowing for the registration select checks membership against this
+/// set via a `data-registration-required` attribute on each kind option.
+fn kind_requires_registration(k: AccountKind) -> bool {
+    matches!(k, AccountKind::Cash | AccountKind::Investment)
+}
+
+/// Currencies offered to the user across any institution. The per-institution
+/// narrowing in `supported_currencies_attr` hides the ones that don't apply.
+const ALL_CURRENCIES: &[Currency] = &[Currency::Cad, Currency::Usd, Currency::Eur];
 
 /// Comma-separated `AccountKind` names for an institution, used as the
 /// `data-kinds` attribute so the client-side Kind-dropdown filter can narrow
@@ -28,6 +39,16 @@ fn supported_kinds_attr(inst: Institution) -> String {
     inst.supported_kinds()
         .iter()
         .map(|k| k.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Comma-separated ISO currency codes for an institution — powers the
+/// currency dropdown's `data-currencies` filter, same shape as `data-kinds`.
+fn supported_currencies_attr(inst: Institution) -> String {
+    inst.supported_currencies()
+        .iter()
+        .map(|c| c.code())
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -43,6 +64,7 @@ fn import_accept_for(importers: &[ImportKind]) -> String {
             | ImportKind::CibcCsv
             | ImportKind::CibcChequingCsv
             | ImportKind::WealthsimpleCsv
+            | ImportKind::WealthsimpleStatementCsv
             | ImportKind::WiseCsv => {
                 if !parts.contains(&".csv") {
                     parts.push(".csv");
@@ -63,42 +85,87 @@ fn import_accept_for(importers: &[ImportKind]) -> String {
     parts.join(",")
 }
 
-/// Narrow the Kind `<select>` to the currently-selected institution's
-/// `supported_kinds()`. Hooked up via `data-kind-target` (the id of the
-/// target `<select>`) and `data-kinds` (the comma-separated allowed names
-/// on each `<option>`). Preserves the current Kind if it's still valid,
-/// otherwise falls back to the institution's first supported kind.
+/// Narrow dependent `<select>` controls to the currently-selected
+/// institution's profile. Hooked up via two attribute pairs on the
+/// institution `<select>`:
+///
+///   - `data-kind-target` + per-option `data-kinds`
+///   - `data-currency-target` + per-option `data-currencies`
+///
+/// Each targets the id of a dependent `<select>`. Preserves the current
+/// value if still valid; otherwise the browser keeps whatever option
+/// remains selected (typically the first).
+///
+/// Separately, the kind `<select>` drives the visibility of the
+/// registration `<select>` via a `data-registration-target` attribute
+/// and a per-option `data-registration-required="1"` flag: registration
+/// is shown (and required) only for kinds that accept one.
 const KIND_FILTER_JS: &str = r#"
 (function() {
-    function wire(institutionSel) {
-        var kindId = institutionSel.getAttribute('data-kind-target');
-        var kindSel = document.getElementById(kindId);
-        if (!kindSel) return;
-        var allOptions = Array.prototype.slice.call(kindSel.options).map(function(o) {
-            return { value: o.value, label: o.textContent };
+    function narrow(institutionSel, targetAttr, optionAttr) {
+        var targetId = institutionSel.getAttribute(targetAttr);
+        if (!targetId) return;
+        var targetSel = document.getElementById(targetId);
+        if (!targetSel) return;
+        // Preserve every attribute on the original options, not just
+        // value/label — downstream wiring (e.g. wireRegistration) reads
+        // per-option data-* attributes that would otherwise be stripped
+        // when the select is rebuilt below.
+        var allOptions = Array.prototype.slice.call(targetSel.options).map(function(o) {
+            var attrs = {};
+            Array.prototype.slice.call(o.attributes).forEach(function(a) {
+                attrs[a.name] = a.value;
+            });
+            return { value: o.value, label: o.textContent, attrs: attrs };
         });
         function refresh() {
             var opt = institutionSel.options[institutionSel.selectedIndex];
-            var allowed = (opt.getAttribute('data-kinds') || '').split(',').filter(Boolean);
-            var prev = kindSel.value;
-            kindSel.innerHTML = '';
+            var allowed = (opt.getAttribute(optionAttr) || '').split(',').filter(Boolean);
+            var prev = targetSel.value;
+            targetSel.innerHTML = '';
             allOptions.forEach(function(o) {
                 if (allowed.indexOf(o.value) === -1) return;
                 var node = document.createElement('option');
+                Object.keys(o.attrs).forEach(function(name) {
+                    node.setAttribute(name, o.attrs[name]);
+                });
                 node.value = o.value;
                 node.textContent = o.label;
-                kindSel.appendChild(node);
+                targetSel.appendChild(node);
             });
             if (allowed.indexOf(prev) !== -1) {
-                kindSel.value = prev;
+                targetSel.value = prev;
             }
+            targetSel.dispatchEvent(new Event('change'));
         }
         institutionSel.addEventListener('change', refresh);
         refresh();
     }
+    function wireRegistration(kindSel) {
+        var targetId = kindSel.getAttribute('data-registration-target');
+        if (!targetId) return;
+        var targetSel = document.getElementById(targetId);
+        if (!targetSel) return;
+        var wrapper = targetSel.closest('label') || targetSel;
+        function refresh() {
+            var opt = kindSel.options[kindSel.selectedIndex];
+            var required = opt && opt.getAttribute('data-registration-required') === '1';
+            wrapper.hidden = !required;
+            targetSel.disabled = !required;
+            targetSel.required = required;
+        }
+        kindSel.addEventListener('change', refresh);
+        refresh();
+    }
     Array.prototype.slice
-        .call(document.querySelectorAll('select[data-kind-target]'))
-        .forEach(wire);
+        .call(document.querySelectorAll('select[data-kind-target], select[data-currency-target]'))
+        .forEach(function(sel) {
+            narrow(sel, 'data-kind-target', 'data-kinds');
+            narrow(sel, 'data-currency-target', 'data-currencies');
+        });
+    Array.prototype.slice
+        .call(document.querySelectorAll('select[data-registration-target]'))
+        .forEach(wireRegistration);
 })();
 "#;
 
@@ -189,18 +256,41 @@ pub async fn accounts_page(
                     }
                     label {
                         "Institution "
-                        select name="institution" required data-kind-target="new-account-kind" {
+                        select name="institution" required
+                            data-kind-target="new-account-kind"
+                            data-currency-target="new-account-currency" {
                             @for inst in Institution::ALL {
-                                option value=(inst.as_str()) data-kinds=(supported_kinds_attr(*inst))
+                                option value=(inst.as_str())
+                                    data-kinds=(supported_kinds_attr(*inst))
+                                    data-currencies=(supported_currencies_attr(*inst))
                                     { (inst.as_str()) }
                             }
                         }
                     }
                     label {
                         "Kind "
-                        select id="new-account-kind" name="kind" required {
+                        select id="new-account-kind" name="kind" required
+                            data-registration-target="new-account-registration" {
                             @for k in ALL_KINDS {
-                                option value=(k) { (k) }
+                                option value=(k)
+                                    data-registration-required=(if kind_requires_registration(*k) { "1" } else { "0" })
+                                    { (k) }
+                            }
+                        }
+                    }
+                    label {
+                        "Currency "
+                        select id="new-account-currency" name="currency" required {
+                            @for c in ALL_CURRENCIES {
+                                option value=(c.code()) { (c.code()) }
+                            }
+                        }
+                    }
+                    label {
+                        "Registration "
+                        select id="new-account-registration" name="registration" {
+                            @for r in Registration::ALL {
+                                option value=(r) selected[*r == Registration::NonRegistered] { (r.label()) }
                             }
                         }
                     }
@@ -217,6 +307,13 @@ pub struct NewAccountForm {
     pub name: String,
     pub institution: String,
     pub kind: String,
+    pub currency: String,
+    /// Absent / empty when `kind == CreditCard`; one of RRSP / TFSA / RESP /
+    /// NonRegistered otherwise. The JS `wireRegistration()` hides (and
+    /// disables) the select for CreditCard, so the browser omits it from
+    /// the form submission.
+    #[serde(default)]
+    pub registration: Option<String>,
 }
 
 pub async fn create_account(
@@ -242,13 +339,51 @@ pub async fn create_account(
             kind
         )));
     }
+    let currency: Currency = form
+        .currency
+        .parse()
+        .map_err(|_| anyhow::anyhow!("unknown currency {:?}", form.currency))?;
+    if !institution.supported_currencies().contains(&currency) {
+        return Err(WebError(anyhow::anyhow!(
+            "{} does not offer {} accounts",
+            institution.as_str(),
+            currency.code()
+        )));
+    }
+    let registration = parse_registration_for(kind, form.registration.as_deref())?;
 
-    repo::create_account(&state.pool, name, institution, kind).await?;
+    repo::create_account(&state.pool, name, institution, kind, currency, registration).await?;
 
     let qs = form_urlencoded::Serializer::new(String::new())
         .append_pair("created", name)
         .finish();
     Ok(Redirect::to(&format!("/accounts?{qs}")))
+}
+
+/// Parse the form's `registration` field into the typed enum, enforcing the
+/// (kind, registration) pairing. The JS hides the `<select>` for
+/// `CreditCard`, so the submission either omits it or sends the empty
+/// string; we accept both. For `Cash` / `Investment`, require a valid value.
+fn parse_registration_for(
+    kind: AccountKind,
+    raw: Option<&str>,
+) -> Result<Option<Registration>, WebError> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
+    match (kind, trimmed) {
+        (AccountKind::CreditCard, None) => Ok(None),
+        (AccountKind::CreditCard, Some(_)) => Err(WebError(anyhow::anyhow!(
+            "credit card accounts do not carry a registration"
+        ))),
+        (AccountKind::Cash | AccountKind::Investment, None) => Err(WebError(anyhow::anyhow!(
+            "registration is required for {} accounts",
+            kind
+        ))),
+        (AccountKind::Cash | AccountKind::Investment, Some(s)) => {
+            Ok(Some(s.parse().map_err(|_| {
+                anyhow::anyhow!("unknown registration {:?}", s)
+            })?))
+        }
+    }
 }
 
 pub async fn edit_account_page(
@@ -270,10 +405,13 @@ pub async fn edit_account_page(
                 }
                 label {
                     "Institution "
-                    select name="institution" required data-kind-target="edit-account-kind" {
+                    select name="institution" required
+                        data-kind-target="edit-account-kind"
+                        data-currency-target="edit-account-currency" {
                         @for inst in Institution::ALL {
                             option value=(inst.as_str())
                                 data-kinds=(supported_kinds_attr(*inst))
+                                data-currencies=(supported_currencies_attr(*inst))
                                 selected[*inst == acct.institution]
                                 { (inst.as_str()) }
                         }
@@ -281,9 +419,28 @@ pub async fn edit_account_page(
                 }
                 label {
                     "Kind "
-                    select id="edit-account-kind" name="kind" required {
+                    select id="edit-account-kind" name="kind" required
+                        data-registration-target="edit-account-registration" {
                         @for k in ALL_KINDS {
-                            option value=(k) selected[*k == acct.kind] { (k) }
+                            option value=(k) selected[*k == acct.kind]
+                                data-registration-required=(if kind_requires_registration(*k) { "1" } else { "0" })
+                                { (k) }
+                        }
+                    }
+                }
+                label {
+                    "Currency "
+                    select id="edit-account-currency" name="currency" required {
+                        @for c in ALL_CURRENCIES {
+                            option value=(c.code()) selected[*c == acct.currency] { (c.code()) }
+                        }
+                    }
+                }
+                label {
+                    "Registration "
+                    select id="edit-account-registration" name="registration" {
+                        @for r in Registration::ALL {
+                            option value=(r) selected[Some(*r) == acct.registration] { (r.label()) }
                         }
                     }
                 }
@@ -319,9 +476,29 @@ pub async fn update_account(
             kind
         )));
     }
+    let currency: Currency = form
+        .currency
+        .parse()
+        .map_err(|_| anyhow::anyhow!("unknown currency {:?}", form.currency))?;
+    if !institution.supported_currencies().contains(&currency) {
+        return Err(WebError(anyhow::anyhow!(
+            "{} does not offer {} accounts",
+            institution.as_str(),
+            currency.code()
+        )));
+    }
+    let registration = parse_registration_for(kind, form.registration.as_deref())?;
 
-    let found =
-        repo::update_account(&state.pool, AccountId(account_id), name, institution, kind).await?;
+    let found = repo::update_account(
+        &state.pool,
+        AccountId(account_id),
+        name,
+        institution,
+        kind,
+        currency,
+        registration,
+    )
+    .await?;
     if !found {
         return Err(WebError(anyhow::anyhow!("account {account_id} not found")));
     }
@@ -553,7 +730,7 @@ fn render_balance_cell(a: &Account, balance: Option<&AccountBalance>) -> Markup 
             // CreditCard sum runs positive when you owe money, so flip.
             let display = match a.kind {
                 AccountKind::CreditCard => -*raw,
-                AccountKind::Cash | AccountKind::Brokerage => *raw,
+                AccountKind::Cash | AccountKind::Investment => *raw,
             };
             let class = sign_class(display);
             html! { td class=(class) { (format_money(display, a.currency.code())) } }
@@ -698,7 +875,7 @@ pub async fn spending_page(
 }
 
 /// Stacked-bar income chart. Mirror of `spending_page` but sums inflows on
-/// Cash/Brokerage accounts; CC refunds are not counted (they reverse
+/// Cash/Investment accounts; CC refunds are not counted (they reverse
 /// spending, not income). Cross-account transfers are filtered out the
 /// same way as in /spending.
 pub async fn income_page(
@@ -875,7 +1052,7 @@ impl CashflowLabels {
                 route: "/income",
                 canvas_id: "income-chart",
                 empty_msg: "No income in this window. Income counts inflows on \
-                            chequing/brokerage accounts (excluding transfers between \
+                            chequing/investment accounts (excluding transfers between \
                             your own accounts).",
             },
         }
@@ -1016,13 +1193,13 @@ fn palette_color(account_id: i64) -> &'static str {
 
 fn transaction_row(t: &TransactionListItem) -> Markup {
     let date = t.posted_at.date();
-    // For asset accounts (Cash, Brokerage) a positive amount means money in →
+    // For asset accounts (Cash, Investment) a positive amount means money in →
     // green. For liability accounts (CreditCard) the CSVs store charges as
     // positive (new debt, red) and payments/refunds as negative (money back,
     // green) — so the sign-to-color mapping is inverted.
     let inflow = match t.account_kind {
         AccountKind::CreditCard => t.amount.is_sign_negative(),
-        AccountKind::Cash | AccountKind::Brokerage => !t.amount.is_sign_negative(),
+        AccountKind::Cash | AccountKind::Investment => !t.amount.is_sign_negative(),
     };
     let amount_class = if inflow { "num pos" } else { "num neg" };
     html! {

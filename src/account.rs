@@ -13,7 +13,49 @@ pub struct AccountId(pub i64);
 pub enum AccountKind {
     Cash,
     CreditCard,
-    Brokerage,
+    Investment,
+}
+
+/// Tax-registration tag on a `Cash` or `Investment` account. `CreditCard`
+/// accounts never carry a registration — the pairing invariant is enforced
+/// in the DB with a CHECK and re-checked in Rust by
+/// `repo::validate_registration` (so a bad pairing surfaces as
+/// `StorageError::InvalidAccount` rather than a raw SQLite CHECK failure).
+/// Strum serializes the three abbreviations in uppercase to match the DB
+/// stored form; `NonRegistered` stays PascalCase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Display, EnumString)]
+pub enum Registration {
+    #[strum(serialize = "RRSP")]
+    #[serde(rename = "RRSP")]
+    Rrsp,
+    #[strum(serialize = "TFSA")]
+    #[serde(rename = "TFSA")]
+    Tfsa,
+    #[strum(serialize = "RESP")]
+    #[serde(rename = "RESP")]
+    Resp,
+    NonRegistered,
+}
+
+impl Registration {
+    pub const ALL: &'static [Registration] = &[
+        Registration::Rrsp,
+        Registration::Tfsa,
+        Registration::Resp,
+        Registration::NonRegistered,
+    ];
+
+    /// Human-readable label for form markup. Strum's `Display` is the DB
+    /// stored form and is also fine for abbreviations, but `NonRegistered`
+    /// reads better as "Non-registered" in the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Registration::Rrsp => "RRSP",
+            Registration::Tfsa => "TFSA",
+            Registration::Resp => "RESP",
+            Registration::NonRegistered => "Non-registered",
+        }
+    }
 }
 
 /// Closed list of supported institutions. The variant name is stored in
@@ -23,7 +65,8 @@ pub enum AccountKind {
 /// Institutions act as a profile: each one derives the account's default
 /// currency, the multi-currency opt-in flag, and the set of account kinds
 /// the institution actually issues. The web form uses these to keep the
-/// user from creating, say, a Wise CreditCard or a Rogers brokerage.
+/// user from creating, say, a Wise CreditCard or a Rogers investment
+/// account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString)]
 pub enum Institution {
     #[strum(serialize = "Rogers")]
@@ -60,11 +103,23 @@ impl Institution {
         }
     }
 
-    /// Default account currency for a new account at this institution. All
-    /// four issuers today are CAD-denominated; Wise rows land in CAD/USD/EUR
-    /// but the parent account's declared currency is still CAD.
+    /// Default account currency for a new account at this institution. The
+    /// form uses this as the initial selection; the user can then pick any
+    /// value from `supported_currencies()`.
     pub fn default_currency(self) -> Currency {
         Currency::Cad
+    }
+
+    /// Currencies this institution can denominate an account in. Wealthsimple
+    /// offers a USD HISA ("US Dollar Account") alongside its CAD products;
+    /// all other institutions are CAD-only today. Wise is still CAD-only at
+    /// the account level — its per-row multi-currency behavior is controlled
+    /// by `is_multi_currency()`, not by this list.
+    pub fn supported_currencies(self) -> &'static [Currency] {
+        match self {
+            Institution::Wealthsimple => &[Currency::Cad, Currency::Usd],
+            _ => &[Currency::Cad],
+        }
     }
 
     /// Account kinds this institution actually issues. CIBC issues both a
@@ -74,7 +129,11 @@ impl Institution {
         match self {
             Institution::Rogers => &[AccountKind::CreditCard],
             Institution::Cibc => &[AccountKind::CreditCard, AccountKind::Cash],
-            Institution::Wealthsimple => &[AccountKind::CreditCard],
+            Institution::Wealthsimple => &[
+                AccountKind::CreditCard,
+                AccountKind::Cash,
+                AccountKind::Investment,
+            ],
             Institution::Wise => &[AccountKind::Cash],
             Institution::EqBank => &[AccountKind::Cash],
         }
@@ -103,6 +162,10 @@ impl Institution {
                 &[ImportKind::CibcChequingCsv, ImportKind::CibcChequingPdf]
             }
             (Institution::Wealthsimple, AccountKind::CreditCard) => &[ImportKind::WealthsimpleCsv],
+            (Institution::Wealthsimple, AccountKind::Cash)
+            | (Institution::Wealthsimple, AccountKind::Investment) => {
+                &[ImportKind::WealthsimpleStatementCsv]
+            }
             (Institution::Wise, AccountKind::Cash) => &[ImportKind::WiseCsv],
             (Institution::EqBank, AccountKind::Cash) => &[ImportKind::EqBankPdf],
             _ => &[],
@@ -122,6 +185,10 @@ pub struct Account {
     /// create/update and persisted so reads don't need the institution
     /// profile in scope.
     pub multi_currency: bool,
+    /// Tax-registration tag. `None` iff `kind == CreditCard` (the
+    /// invariant is enforced in the DB CHECK and re-checked by
+    /// `repo::create_account` / `update_account`).
+    pub registration: Option<Registration>,
     pub opened_at: Option<OffsetDateTime>,
     pub closed_at: Option<OffsetDateTime>,
 }
@@ -136,8 +203,8 @@ mod tests {
             serde_json::to_string(&AccountKind::CreditCard).unwrap(),
             "\"CreditCard\""
         );
-        let back: AccountKind = serde_json::from_str("\"Brokerage\"").unwrap();
-        assert!(matches!(back, AccountKind::Brokerage));
+        let back: AccountKind = serde_json::from_str("\"Investment\"").unwrap();
+        assert!(matches!(back, AccountKind::Investment));
     }
 
     #[test]
@@ -145,12 +212,42 @@ mod tests {
         for kind in [
             AccountKind::Cash,
             AccountKind::CreditCard,
-            AccountKind::Brokerage,
+            AccountKind::Investment,
         ] {
             let s = kind.to_string();
             let parsed: AccountKind = s.parse().unwrap();
             assert_eq!(parsed, kind);
         }
+    }
+
+    #[test]
+    fn registration_round_trips_through_strum_and_serde() {
+        for reg in Registration::ALL {
+            let s = reg.to_string();
+            let parsed: Registration = s.parse().unwrap();
+            assert_eq!(parsed, *reg);
+            let json = serde_json::to_string(reg).unwrap();
+            let back: Registration = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, *reg);
+        }
+    }
+
+    #[test]
+    fn registration_stored_forms_match_db_check() {
+        // The DB CHECK accepts exactly these four spellings.
+        assert_eq!(Registration::Rrsp.to_string(), "RRSP");
+        assert_eq!(Registration::Tfsa.to_string(), "TFSA");
+        assert_eq!(Registration::Resp.to_string(), "RESP");
+        assert_eq!(Registration::NonRegistered.to_string(), "NonRegistered");
+    }
+
+    #[test]
+    fn registration_from_str_rejects_unknown() {
+        // Strum is case-sensitive; we don't want silent coercion.
+        assert!("rrsp".parse::<Registration>().is_err());
+        assert!("FHSA".parse::<Registration>().is_err());
+        assert!("Non-registered".parse::<Registration>().is_err());
+        assert!("non_registered".parse::<Registration>().is_err());
     }
 
     #[test]
@@ -160,6 +257,9 @@ mod tests {
         // PascalCase spelling and we don't want silent coercion.
         assert!("cash".parse::<AccountKind>().is_err());
         assert!("credit_card".parse::<AccountKind>().is_err());
+        // Old spelling — must be rejected so stale callers fail loud
+        // rather than silently round-trip.
+        assert!("Brokerage".parse::<AccountKind>().is_err());
     }
 
     #[test]
@@ -177,6 +277,19 @@ mod tests {
             &[AccountKind::CreditCard]
         );
         assert_eq!(Institution::Wise.supported_kinds(), &[AccountKind::Cash]);
+        assert_eq!(
+            Institution::Wealthsimple.supported_kinds(),
+            &[
+                AccountKind::CreditCard,
+                AccountKind::Cash,
+                AccountKind::Investment,
+            ],
+        );
+        assert_eq!(
+            Institution::Wealthsimple.supported_currencies(),
+            &[Currency::Cad, Currency::Usd],
+        );
+        assert_eq!(Institution::Rogers.supported_currencies(), &[Currency::Cad]);
         assert!(Institution::Wise.is_multi_currency());
         assert!(!Institution::Rogers.is_multi_currency());
         assert!(!Institution::Cibc.is_multi_currency());
@@ -202,6 +315,7 @@ mod tests {
             kind: AccountKind::CreditCard,
             currency: Currency::Cad,
             multi_currency: false,
+            registration: None,
             opened_at: None,
             closed_at: None,
         };
@@ -212,5 +326,6 @@ mod tests {
         assert_eq!(back.currency.code(), "CAD");
         assert_eq!(back.institution, Institution::Cibc);
         assert!(matches!(back.kind, AccountKind::CreditCard));
+        assert_eq!(back.registration, None);
     }
 }

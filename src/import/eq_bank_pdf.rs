@@ -42,7 +42,7 @@ use std::path::Path;
 
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
+use sqlx::SqlitePool;
 use time::{Date, Month};
 
 use super::pdf_common::{
@@ -144,31 +144,15 @@ async fn import_parsed_statement(
     Ok(summary)
 }
 
-/// Resolve the id of a root category with `kind = 'interest_and_dividends'`
-/// — migration 0010 seeds exactly one such row ("Interest"), but the user
-/// is free to rename it through the UI. Matching on `kind` (not name) keeps
-/// auto-tagging working after a rename; with multiple roots we pick the
-/// lowest id so the target is deterministic across imports.
-///
-/// If no such category exists (user deleted it) the import still succeeds,
-/// interest rows just stay uncategorized — better than rejecting the file.
+/// Resolve the id of the seeded `interest_and_dividends` root category.
+/// Thin wrapper around `super::lookup_root_category_by_kind` so the EQ Bank
+/// importer can stay focused on its own naming ("Interest received" rows).
+/// Returns `Ok(None)` when the user deleted the root — the import still
+/// succeeds, interest rows just stay uncategorized.
 async fn lookup_interest_category(
     conn: &mut sqlx::SqliteConnection,
 ) -> Result<Option<CategoryId>, ImportError> {
-    let row = sqlx::query(
-        "SELECT id FROM categories
-         WHERE parent_id IS NULL
-           AND kind = 'interest_and_dividends'
-         ORDER BY id
-         LIMIT 1",
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(StorageError::from)?;
-    Ok(row.map(|r| {
-        let id: i64 = r.get("id");
-        CategoryId(id)
-    }))
+    super::lookup_root_category_by_kind(conn, "interest_and_dividends").await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -979,6 +963,7 @@ fn assign_occurrences(rows: &mut [PdfRow]) {
 mod tests {
     use super::*;
     use crate::storage::open_in_memory;
+    use sqlx::Row;
     use time::macros::date;
 
     // Synthesized new-vintage statement text in the shape `pdf-extract`

@@ -508,6 +508,7 @@ mod tests {
             .append_pair("name", "  Brand New  ")
             .append_pair("institution", "CIBC")
             .append_pair("kind", "CreditCard")
+            .append_pair("currency", "CAD")
             .finish();
         let res = app
             .oneshot(
@@ -549,6 +550,7 @@ mod tests {
             .append_pair("name", "   ")
             .append_pair("institution", "CIBC")
             .append_pair("kind", "CreditCard")
+            .append_pair("currency", "CAD")
             .finish();
         let res = app
             .oneshot(
@@ -1097,7 +1099,9 @@ mod tests {
         // on the account's current institution. Match the full opening tag
         // so a stray `selected` on some other <option> doesn't pass this.
         assert!(
-            body.contains(r#"<option value="Rogers" data-kinds="CreditCard" selected"#),
+            body.contains(
+                r#"<option value="Rogers" data-kinds="CreditCard" data-currencies="CAD" selected"#
+            ),
             "Rogers option must be pre-selected; body: {body}"
         );
         // Same for the Kind dropdown.
@@ -1105,6 +1109,87 @@ mod tests {
             body.contains(r#"<option value="CreditCard" selected"#),
             "CreditCard kind must be pre-selected; body: {body}"
         );
+        // And the Currency dropdown.
+        assert!(
+            body.contains(r#"<option value="CAD" selected"#),
+            "CAD currency must be pre-selected; body: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_account_form_exposes_currency_narrowing_for_wealthsimple() {
+        // The new-account form must carry `data-currencies` per institution
+        // so the JS can narrow the Currency dropdown. Wealthsimple is the
+        // only institution today that offers USD; everything else is CAD-
+        // only. Test both halves so a regression on either surfaces here.
+        let pool = open_in_memory().await.unwrap();
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, "/accounts").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"data-currency-target="new-account-currency""#),
+            "institution <select> must carry data-currency-target: {body}"
+        );
+        assert!(
+            body.contains(r#"<option value="Wealthsimple" data-kinds="CreditCard,Cash,Investment" data-currencies="CAD,USD""#),
+            "Wealthsimple option must advertise CAD,USD: {body}"
+        );
+        assert!(
+            body.contains(
+                r#"<option value="Rogers" data-kinds="CreditCard" data-currencies="CAD""#
+            ),
+            "Rogers option must advertise CAD only: {body}"
+        );
+        assert!(
+            body.contains(r#"<select id="new-account-currency""#),
+            "currency select id must be new-account-currency: {body}"
+        );
+        assert!(
+            body.contains(r#"<option value="USD""#),
+            "USD option must appear: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_account_form_exposes_registration_narrowing_by_kind() {
+        // The new-account form must carry the data-attributes the JS uses
+        // to hide the registration <select> for `CreditCard` and show it
+        // for `Cash` / `Investment`. Also verify all four registration
+        // options are rendered, matching the DB CHECK from migration 0012.
+        let pool = open_in_memory().await.unwrap();
+        let app = router(AppState {
+            pool: Arc::new(pool),
+        });
+        let (status, body) = get_body(app, "/accounts").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"data-registration-target="new-account-registration""#),
+            "kind <select> must carry data-registration-target: {body}"
+        );
+        assert!(
+            body.contains(r#"<option value="CreditCard" data-registration-required="0""#),
+            "CreditCard option must advertise registration-required=0: {body}"
+        );
+        assert!(
+            body.contains(r#"<option value="Cash" data-registration-required="1""#),
+            "Cash option must advertise registration-required=1: {body}"
+        );
+        assert!(
+            body.contains(r#"<option value="Investment" data-registration-required="1""#),
+            "Investment option must advertise registration-required=1: {body}"
+        );
+        assert!(
+            body.contains(r#"<select id="new-account-registration" name="registration""#),
+            "registration <select> must be present with the right id/name: {body}"
+        );
+        for label in ["RRSP", "TFSA", "RESP", "Non-registered"] {
+            assert!(
+                body.contains(label),
+                "registration option {label:?} missing: {body}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1128,6 +1213,8 @@ mod tests {
             .append_pair("name", "New Name")
             .append_pair("institution", "Wise")
             .append_pair("kind", "Cash")
+            .append_pair("currency", "CAD")
+            .append_pair("registration", "NonRegistered")
             .finish();
         let res = app
             .oneshot(
@@ -1229,20 +1316,20 @@ mod tests {
 
     #[tokio::test]
     async fn income_page_excludes_transfers_between_user_accounts() {
-        // A -500 on chequing paired with a +500 on a brokerage on an
-        // adjacent day is a transfer: neither must show up on /income.
+        // A -500 on chequing paired with a +500 on an investment account on
+        // an adjacent day is a transfer: neither must show up on /income.
         let pool = open_in_memory().await.unwrap();
         let chequing: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Chequing', 'CIBC', 'Cash', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await
         .unwrap()
         .get(0);
         let broker: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES ('Broker', 'Wealthsimple', 'Brokerage', 'CAD') RETURNING id",
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES ('Broker', 'Wealthsimple', 'Investment', 'CAD', 'NonRegistered') RETURNING id",
         )
         .fetch_one(&pool)
         .await

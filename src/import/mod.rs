@@ -7,6 +7,7 @@ pub(crate) mod pdf_common;
 pub mod rogers;
 pub mod rogers_pdf;
 pub mod wealthsimple;
+pub mod wealthsimple_statement;
 pub mod wise;
 
 pub use cibc_chequing_pdf::{import_cibc_chequing_pdf, import_cibc_chequing_pdf_bytes};
@@ -98,6 +99,7 @@ pub enum ImportKind {
     CibcChequingCsv,
     CibcChequingPdf,
     WealthsimpleCsv,
+    WealthsimpleStatementCsv,
     WiseCsv,
     EqBankPdf,
 }
@@ -114,6 +116,7 @@ impl ImportKind {
         ImportKind::CibcChequingCsv,
         ImportKind::CibcChequingPdf,
         ImportKind::WealthsimpleCsv,
+        ImportKind::WealthsimpleStatementCsv,
         ImportKind::WiseCsv,
         ImportKind::EqBankPdf,
     ];
@@ -128,6 +131,7 @@ impl ImportKind {
             ImportKind::CibcChequingCsv => "cibc_chequing",
             ImportKind::CibcChequingPdf => "cibc_chequing_pdf",
             ImportKind::WealthsimpleCsv => "wealthsimple",
+            ImportKind::WealthsimpleStatementCsv => "wealthsimple_statement",
             ImportKind::WiseCsv => "wise",
             ImportKind::EqBankPdf => "eq_bank_pdf",
         }
@@ -145,6 +149,7 @@ impl ImportKind {
             ImportKind::CibcChequingCsv => "cibc_chequing_csv",
             ImportKind::CibcChequingPdf => "cibc_chequing_pdf",
             ImportKind::WealthsimpleCsv => "wealthsimple_csv",
+            ImportKind::WealthsimpleStatementCsv => "wealthsimple_statement_csv",
             ImportKind::WiseCsv => "wise_csv",
             ImportKind::EqBankPdf => "eq_bank_pdf",
         }
@@ -173,6 +178,7 @@ impl ImportKind {
             ImportKind::CibcChequingCsv => "CIBC Chequing CSV",
             ImportKind::CibcChequingPdf => "CIBC Chequing PDF statement",
             ImportKind::WealthsimpleCsv => "Wealthsimple CSV",
+            ImportKind::WealthsimpleStatementCsv => "Wealthsimple statement CSV",
             ImportKind::WiseCsv => "Wise CSV",
             ImportKind::EqBankPdf => "EQ Bank PDF statement",
         }
@@ -190,6 +196,7 @@ impl FromStr for ImportKind {
             "cibc_chequing" => Ok(ImportKind::CibcChequingCsv),
             "cibc_chequing_pdf" => Ok(ImportKind::CibcChequingPdf),
             "wealthsimple" => Ok(ImportKind::WealthsimpleCsv),
+            "wealthsimple_statement" => Ok(ImportKind::WealthsimpleStatementCsv),
             "wise" => Ok(ImportKind::WiseCsv),
             "eq_bank_pdf" => Ok(ImportKind::EqBankPdf),
             _ => Err(()),
@@ -232,6 +239,9 @@ pub fn detect_source_within(
             ImportKind::CibcChequingCsv => looks_like_iso_date_prefixed_csv(first_line, 4),
             ImportKind::WealthsimpleCsv => {
                 first_line.starts_with("\"transaction_date\",\"post_date\"")
+            }
+            ImportKind::WealthsimpleStatementCsv => {
+                first_line.starts_with("\"date\",\"transaction\",\"description\"")
             }
             ImportKind::WiseCsv => first_line.starts_with("\"TransferWise ID\",Date"),
         };
@@ -307,6 +317,9 @@ pub async fn import_bytes_as(
         ImportKind::WealthsimpleCsv => {
             import_wealthsimple_bytes(pool, account_id, bytes, source_name).await
         }
+        ImportKind::WealthsimpleStatementCsv => {
+            import_wealthsimple_statement_bytes(pool, account_id, bytes, source_name).await
+        }
         ImportKind::WiseCsv => import_wise_bytes(pool, account_id, bytes, source_name).await,
         ImportKind::EqBankPdf => {
             import_eq_bank_pdf_bytes(pool, account_id, bytes, source_name).await
@@ -360,6 +373,34 @@ pub async fn import_rogers_csv(
     import_rogers_bytes(pool, account_id, &bytes, Some(&path.display().to_string())).await
 }
 
+/// Resolve the id of a root category whose `kind` column matches `kind`.
+/// Matching on `kind` (not name) keeps auto-tagging working when the user
+/// renames the seeded category through the UI; with multiple roots sharing
+/// the same `kind` we pick the lowest id so the target is deterministic.
+///
+/// Returns `Ok(None)` when no such category exists — callers fall back to
+/// leaving the row uncategorized rather than rejecting the file.
+pub(crate) async fn lookup_root_category_by_kind(
+    conn: &mut SqliteConnection,
+    kind: &str,
+) -> Result<Option<CategoryId>, ImportError> {
+    let row = sqlx::query(
+        "SELECT id FROM categories
+         WHERE parent_id IS NULL
+           AND kind = ?
+         ORDER BY id
+         LIMIT 1",
+    )
+    .bind(kind)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(StorageError::from)?;
+    Ok(row.map(|r| {
+        let id: i64 = r.get("id");
+        CategoryId(id)
+    }))
+}
+
 /// Read a Wealthsimple credit-card CSV at `path` and insert its rows into
 /// `account_id`, skipping rows that are already present.
 pub async fn import_wealthsimple_csv(
@@ -390,6 +431,55 @@ pub async fn import_wealthsimple_bytes(
         &mut tx,
         account_id,
         ImportKind::WealthsimpleCsv,
+        source_name,
+        Some(&file_sha256),
+        &pending,
+    )
+    .await?;
+    tx.commit().await.map_err(StorageError::from)?;
+    Ok(summary)
+}
+
+/// Read a Wealthsimple monthly statement CSV at `path` (Cash / Investment /
+/// USD HISA) and insert its rows.
+pub async fn import_wealthsimple_statement_csv(
+    pool: &SqlitePool,
+    account_id: AccountId,
+    path: &Path,
+) -> Result<ImportSummary, ImportError> {
+    let bytes = std::fs::read(path)?;
+    import_wealthsimple_statement_bytes(pool, account_id, &bytes, Some(&path.display().to_string()))
+        .await
+}
+
+/// Parse a Wealthsimple statement CSV from an in-memory byte slice and
+/// import it. Resolves the `interest_and_dividends` and
+/// `rewards_and_grants` root categories inside the import transaction so
+/// auto-tagged rows land under whatever those roots are *right now* — any
+/// subsequent rename stays visible, any deletion just leaves the row
+/// uncategorized (parallel to the EQ Bank importer's fallback).
+pub async fn import_wealthsimple_statement_bytes(
+    pool: &SqlitePool,
+    account_id: AccountId,
+    bytes: &[u8],
+    source_name: Option<&str>,
+) -> Result<ImportSummary, ImportError> {
+    let rows = wealthsimple_statement::parse_csv(bytes)?;
+    let file_sha256 = file_sha256_hex(bytes);
+
+    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    let auto = wealthsimple_statement::AutoCategoryIds {
+        interest: lookup_root_category_by_kind(&mut tx, "interest_and_dividends").await?,
+        rewards: lookup_root_category_by_kind(&mut tx, "rewards_and_grants").await?,
+    };
+    let pending: Vec<_> = rows
+        .iter()
+        .map(|r| r.to_pending(account_id, auto))
+        .collect();
+    let (summary, _import_id) = import_pending_into(
+        &mut tx,
+        account_id,
+        ImportKind::WealthsimpleStatementCsv,
         source_name,
         Some(&file_sha256),
         &pending,
@@ -814,6 +904,12 @@ mod tests {
     const WEALTHSIMPLE_FIXTURE: &str = include_str!("../../tests/fixtures/wealthsimple_sample.csv");
     const WISE_FIXTURE: &str = include_str!("../../tests/fixtures/wise_sample.csv");
     const WISE_USD_FIXTURE: &str = include_str!("../../tests/fixtures/wise_usd_sample.csv");
+    const WS_STMT_CAD_CASH_FIXTURE: &str =
+        include_str!("../../tests/fixtures/wealthsimple_statement_cad_cash_sample.csv");
+    const WS_STMT_CAD_BROKERAGE_FIXTURE: &str =
+        include_str!("../../tests/fixtures/wealthsimple_statement_cad_brokerage_sample.csv");
+    const WS_STMT_USD_FIXTURE: &str =
+        include_str!("../../tests/fixtures/wealthsimple_statement_usd_sample.csv");
 
     #[test]
     fn detect_source_within_rogers_picks_pdf_on_pdf_magic() {
@@ -994,15 +1090,22 @@ mod tests {
         kind: &str,
         currency: &str,
     ) -> AccountId {
+        // Registration is required for Cash/Investment and forbidden for
+        // CreditCard — match the DB CHECK added in migration 0012.
+        let registration: Option<&str> = match kind {
+            "CreditCard" => None,
+            _ => Some("NonRegistered"),
+        };
         let id: i64 = sqlx::query(
-            "INSERT INTO accounts (name, institution, kind, currency)
-             VALUES (?, ?, ?, ?)
+            "INSERT INTO accounts (name, institution, kind, currency, registration)
+             VALUES (?, ?, ?, ?, ?)
              RETURNING id",
         )
         .bind(name)
         .bind(institution)
         .bind(kind)
         .bind(currency)
+        .bind(registration)
         .fetch_one(pool)
         .await
         .unwrap()
@@ -1807,5 +1910,239 @@ mod tests {
         .unwrap();
         assert_eq!(row.0, "TEST CAFE VANCOUVER, BC");
         assert_eq!(row.1, None, "CIBC has no merchant column");
+    }
+
+    async fn make_ws_statement_account(pool: &SqlitePool, kind: &str, currency: &str) -> AccountId {
+        make_account(
+            pool,
+            &format!("WS {kind} {currency}"),
+            "Wealthsimple",
+            kind,
+            currency,
+        )
+        .await
+    }
+
+    #[test]
+    fn detect_source_picks_wealthsimple_statement_csv() {
+        for (kind, fixture) in [
+            (AccountKind::Cash, WS_STMT_CAD_CASH_FIXTURE),
+            (AccountKind::Investment, WS_STMT_CAD_BROKERAGE_FIXTURE),
+            (AccountKind::Cash, WS_STMT_USD_FIXTURE),
+        ] {
+            assert_eq!(
+                detect_source_within(fixture.as_bytes(), Institution::Wealthsimple, kind),
+                Some(ImportKind::WealthsimpleStatementCsv),
+                "failed for {kind:?}",
+            );
+        }
+        // Credit-card CSV under Cash must not be picked up.
+        assert_eq!(
+            detect_source_within(
+                WEALTHSIMPLE_FIXTURE.as_bytes(),
+                Institution::Wealthsimple,
+                AccountKind::Cash,
+            ),
+            None,
+        );
+    }
+
+    #[tokio::test]
+    async fn usd_account_accepts_usd_rows_but_rejects_cad() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_ws_statement_account(&pool, "Cash", "USD").await;
+
+        let csv = write_temp_csv(WS_STMT_USD_FIXTURE);
+        let summary = import_wealthsimple_statement_csv(&pool, acct, csv.path())
+            .await
+            .unwrap();
+        assert_eq!(summary.inserted, 3);
+
+        let cad = write_temp_csv(WS_STMT_CAD_CASH_FIXTURE);
+        let err = import_wealthsimple_statement_csv(&pool, acct, cad.path())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImportError::CurrencyMismatch {
+                    expected: Currency::Usd,
+                    actual: Currency::Cad,
+                    ..
+                }
+            ),
+            "got {err:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn cad_account_rejects_usd_statement() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_ws_statement_account(&pool, "Cash", "CAD").await;
+        let csv = write_temp_csv(WS_STMT_USD_FIXTURE);
+        let err = import_wealthsimple_statement_csv(&pool, acct, csv.path())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImportError::CurrencyMismatch {
+                    expected: Currency::Cad,
+                    actual: Currency::Usd,
+                    ..
+                }
+            ),
+            "got {err:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn wealthsimple_statement_auto_tags_interest_and_rewards_rows() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_ws_statement_account(&pool, "Investment", "CAD").await;
+        let csv = write_temp_csv(WS_STMT_CAD_BROKERAGE_FIXTURE);
+        import_wealthsimple_statement_csv(&pool, acct, csv.path())
+            .await
+            .unwrap();
+
+        let interest_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM categories
+             WHERE parent_id IS NULL AND kind = 'interest_and_dividends'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let rewards_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM categories
+             WHERE parent_id IS NULL AND kind = 'rewards_and_grants'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let tagged: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT memo, category_id FROM transactions
+             WHERE account_id = ? ORDER BY posted_at, memo",
+        )
+        .bind(acct.0)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        for (memo, category_id) in &tagged {
+            match memo.as_str() {
+                "DIV" | "FPLINT" => assert_eq!(
+                    *category_id,
+                    Some(interest_id),
+                    "{memo} must route to interest root",
+                ),
+                "CONT" | "BUY" | "SELL" | "LOAN" | "RECALL" | "STKDIS" | "WD" => {
+                    assert_eq!(*category_id, None, "{memo} must stay uncategorized");
+                }
+                other => panic!("unexpected memo {other:?} in investment fixture"),
+            }
+        }
+
+        // Avoid unused-var lint when the investment fixture doesn't include
+        // any rewards-eligible codes — still assert the root exists.
+        assert!(rewards_id > 0);
+    }
+
+    #[tokio::test]
+    async fn wealthsimple_statement_cash_fixture_routes_rewards_rows() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_ws_statement_account(&pool, "Cash", "CAD").await;
+        let csv = write_temp_csv(WS_STMT_CAD_CASH_FIXTURE);
+        import_wealthsimple_statement_csv(&pool, acct, csv.path())
+            .await
+            .unwrap();
+
+        let rewards_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM categories
+             WHERE parent_id IS NULL AND kind = 'rewards_and_grants'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let interest_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM categories
+             WHERE parent_id IS NULL AND kind = 'interest_and_dividends'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let rows: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT memo, category_id FROM transactions
+             WHERE account_id = ? ORDER BY posted_at, memo",
+        )
+        .bind(acct.0)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        for (memo, category_id) in &rows {
+            match memo.as_str() {
+                "INT" => assert_eq!(*category_id, Some(interest_id)),
+                "GIVEAWAY" | "REFUND" => {
+                    assert_eq!(
+                        *category_id,
+                        Some(rewards_id),
+                        "{memo} must route to rewards"
+                    );
+                }
+                "EFT" | "AFT_OUT" | "MONEY_MOVEMENT_IN" => {
+                    assert_eq!(*category_id, None, "{memo} must stay uncategorized");
+                }
+                other => panic!("unexpected memo {other:?} in cash fixture"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wealthsimple_statement_import_survives_missing_rewards_category() {
+        // If the user deletes the seeded rewards root, the import still
+        // succeeds; rewards-eligible rows just land uncategorized. Mirrors
+        // EQ Bank's interest-root fallback.
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_ws_statement_account(&pool, "Cash", "CAD").await;
+        sqlx::query("DELETE FROM categories WHERE kind = 'rewards_and_grants'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let csv = write_temp_csv(WS_STMT_CAD_CASH_FIXTURE);
+        let summary = import_wealthsimple_statement_csv(&pool, acct, csv.path())
+            .await
+            .unwrap();
+        assert_eq!(summary.inserted, 6);
+
+        let uncategorized: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM transactions
+             WHERE account_id = ?
+               AND memo IN ('GIVEAWAY','REFUND')
+               AND category_id IS NULL",
+        )
+        .bind(acct.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(uncategorized, 2, "rewards rows must fall back to None");
+    }
+
+    #[tokio::test]
+    async fn wealthsimple_statement_reimport_same_bytes_is_rejected() {
+        let pool = open_in_memory().await.unwrap();
+        let acct = make_ws_statement_account(&pool, "Cash", "CAD").await;
+        let csv = write_temp_csv(WS_STMT_CAD_CASH_FIXTURE);
+        import_wealthsimple_statement_csv(&pool, acct, csv.path())
+            .await
+            .unwrap();
+        let err = import_wealthsimple_statement_csv(&pool, acct, csv.path())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ImportError::FileAlreadyImported { .. }),
+            "got {err:?}",
+        );
     }
 }

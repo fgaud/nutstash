@@ -13,10 +13,14 @@ pub enum CategoryKind {
     Expense,
     Transfer,
     Investment,
-    /// Interest (HISA, chequing) and brokerage dividends. Split out from
+    /// Interest (HISA, chequing) and investment dividends. Split out from
     /// `Income` so the /income chart sees only earned money — interest is
     /// passive yield and should be surfaced on its own.
     InterestAndDividends,
+    /// RESP/education grants, account-opening giveaways, and fee refunds.
+    /// Split out from `Income` so these windfalls don't inflate earned-
+    /// income totals on /income.
+    RewardsAndGrants,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +51,7 @@ mod tests {
             CategoryKind::Transfer,
             CategoryKind::Investment,
             CategoryKind::InterestAndDividends,
+            CategoryKind::RewardsAndGrants,
         ] {
             let s = kind.to_string();
             let parsed: CategoryKind = s.parse().unwrap();
@@ -68,6 +73,18 @@ mod tests {
         assert_eq!(
             "interest_and_dividends".parse::<CategoryKind>().unwrap(),
             CategoryKind::InterestAndDividends
+        );
+    }
+
+    #[test]
+    fn rewards_and_grants_round_trips_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&CategoryKind::RewardsAndGrants).unwrap(),
+            "\"rewards_and_grants\""
+        );
+        assert_eq!(
+            "rewards_and_grants".parse::<CategoryKind>().unwrap(),
+            CategoryKind::RewardsAndGrants
         );
     }
 
